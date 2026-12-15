@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from datetime import datetime
 
 import gi
@@ -63,8 +64,10 @@ try:
     from gi.repository import SpiceClientGlib, SpiceClientGtk  # type: ignore
 
     HAVE_SPICE = True
-except (ValueError, ImportError):
+except Exception as _spice_err:  # noqa: BLE001
     HAVE_SPICE = False
+    # Que el motivo exacto no se pierda: se ve en la terminal al arrancar
+    print(f"Aviso: visor SPICE no disponible ({_spice_err})", file=sys.stderr)
 
 try:
     gi.require_version("GtkVnc", "2.0")
