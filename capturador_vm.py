@@ -807,6 +807,18 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             lambda *_: self.on_action("dry_run"), bg="#9a9996")
         row_capture.append(self.btn_copy)
 
+        # ---- Atajo de teclado: Ctrl+S captura las VMs seleccionadas ----
+        shortcut = Gtk.Shortcut(
+            trigger=Gtk.KeyvalTrigger(
+                keyval=Gdk.KEY_s,
+                modifiers=Gdk.ModifierType.CONTROL_MASK,
+            ),
+            action=Gtk.CallbackAction.new(self.on_shortcut_shot),
+        )
+        ctrl = Gtk.ShortcutController()
+        ctrl.add_shortcut(shortcut)
+        self.add_controller(ctrl)
+
         # ---- Registro plegable ----
         self.expander = Gtk.Expander(label="Registro de operaciones")
         self.expander.set_tooltip_text(
@@ -972,6 +984,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             png = os.path.join(rec["dir"], f"frame-{n:04d}.png")
             run_cmd(["virsh", "screenshot", vm, png])
         rec["frames"] = n
+
+    def on_shortcut_shot(self, *_args) -> bool:
+        """Ctrl+S: capturar la pantalla de las máquinas seleccionadas."""
+        self.on_action("shot")
+        return True
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
