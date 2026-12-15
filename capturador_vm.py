@@ -201,20 +201,28 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
     return True, f"[{vm}] Apagado ACPI solicitado (el sistema se cierra con calma).", cmd_str
 
 
-def vm_delete(vm: str) -> tuple[bool, str, str]:
-    """Elimina la definición de una VM (virsh undefine).
-    El disco qcow2 y las capturas NO se borran. Devuelve (ok, mensaje, comando)."""
+def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
+    """Elimina la definición de una VM (virsh undefine) y opcionalmente
+    su disco qcow2. Devuelve (ok, mensaje, comando)."""
     cmd = ["virsh", "undefine", vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
         return False, f"[{vm}] Error al eliminar: {out}", cmd_str
-    return (
-        True,
-        f"[{vm}] Máquina eliminada de libvirt. El disco se conserva en "
-        "/var/lib/libvirt/images/ (bórralo a mano si ya no lo quieres).",
-        cmd_str,
-    )
+    msg = f"[{vm}] Máquina eliminada de libvirt."
+    img = f"/var/lib/libvirt/images/{vm}.qcow2"
+    if delete_disk:
+        if os.path.exists(img):
+            if run_cmd(["rm", "-f", img])[0] == 0:
+                msg += f" Disco borrado: {img}"
+                cmd_str += f" ; rm -f {img}"
+            else:
+                msg += f" Aviso: no se pudo borrar el disco {img} (¿permisos?)"
+        else:
+            msg += f" No había disco que borrar ({img} no existe)."
+    elif os.path.exists(img):
+        msg += f" El disco se conserva en {img} (bórralo a mano si no lo quieres)."
+    return True, msg, cmd_str
 
 
 def vm_create(
@@ -931,17 +939,30 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                     buttons=Gtk.ButtonsType.YES_NO,
                     text=f"¿Eliminar la máquina '{vm}'?",
                     secondary_text=(
-                        "Se quitará de libvirt (virsh undefine). Los discos y "
-                        "las capturas se conservan. Se puede deshacer solo "
-                        "recreando la máquina."
+                        "Se quitará de libvirt (virsh undefine). Marca la "
+                        "casilla si además quieres borrar su disco."
                     ),
                 )
+                img = f"/var/lib/libvirt/images/{vm}.qcow2"
+                check_disk = Gtk.CheckButton(
+                    label=f"Borrar también el disco:\n{img}"
+                    if os.path.exists(img)
+                    else "Borrar también el disco (no existe)"
+                )
+                check_disk.set_active(False)
+                if not os.path.exists(img):
+                    check_disk.set_sensitive(False)
+                check_disk.set_halign(Gtk.Align.START)
+                check_disk.set_margin_top(8)
+                check_disk.set_margin_bottom(8)
+                dlg.get_content_area().append(check_disk)
 
-                def on_del_response(dialog, response, vm=vm) -> None:
+                def on_del_response(dialog, response, vm=vm, check=check_disk) -> None:
+                    borrar_disco = check.get_active()
                     dialog.destroy()
                     if response != Gtk.ResponseType.YES:
                         return
-                    ok, msg, cmd = vm_delete(vm)
+                    ok, msg, cmd = vm_delete(vm, delete_disk=borrar_disco)
                     self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
                     if ok:
                         self.load_vms()
