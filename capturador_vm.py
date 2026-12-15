@@ -37,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 import gi
@@ -243,21 +244,46 @@ def vm_disk_path(vm: str) -> str | None:
 
 
 def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
-    """Elimina la definición de una VM (virsh undefine) y opcionalmente
-    su disco qcow2. Devuelve (ok, mensaje, comando)."""
-    # Ruta real del disco, consultada ANTES de quitar la definición
-    disco = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
+    """Elimina una VM y opcionalmente su disco qcow2.
+    Devuelve (ok, mensaje, comando).
 
-    cmd = ["virsh", "undefine", vm]
-    code, out = run_cmd(cmd)
-    cmd_str = shlex.join(cmd)
-    if code != 0:
+    Gestiona también las VMs transitorias (definidas solo en marcha):
+    no admiten undefine, así que se apagan y desaparecen solas.
+    """
+    # Ruta real del disco, consultada ANTES de apagar/quitar la VM
+    disco = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
+    cmd_str = ""
+
+    # 1) Si está en marcha: apagado limpio y, si no obedece en ~5 s,
+    #    apagado forzado. El usuario ya confirmó el borrado completo.
+    _c, state = run_cmd(["virsh", "domstate", vm])
+    s = state.lower()
+    if "ejecuc" in s or "running" in s:
+        run_cmd(["virsh", "shutdown", vm])
+        for _ in range(10):
+            time.sleep(0.5)
+            _c, state = run_cmd(["virsh", "domstate", vm])
+            st = state.lower()
+            if "ejecuc" not in st and "running" not in st:
+                break
+        else:
+            run_cmd(["virsh", "destroy", vm])
+        cmd_str += f"virsh shutdown {shlex.quote(vm)} ; "
+
+    # 2) undefine; una VM transitoria ya no existe al apagarse
+    code, out = run_cmd(["virsh", "undefine", vm])
+    cmd_str += shlex.join(["virsh", "undefine", vm])
+    if "transient" in out:
+        msg = f"[{vm}] Máquina transitoria: se apagó y quedó eliminada."
+    elif code != 0:
         return False, f"[{vm}] Error al eliminar: {out}", cmd_str
-    msg = f"[{vm}] Máquina eliminada de libvirt."
+    else:
+        msg = f"[{vm}] Máquina eliminada de libvirt."
+
+    # 3) Borrado opcional del disco: pertenece a root/libvirt-qemu, así
+    #    que se usa la API de libvirt (virsh vol-delete), que sí tiene
+    #    permisos; un "rm" desde la aplicación fallaría.
     if delete_disk:
-        # El disco pertenece a root/libvirt-qemu: se borra con la API de
-        # libvirt (virsh vol-delete), que sí tiene permisos. Un "rm"
-        # desde la aplicación fallaría por permisos.
         if os.path.exists(disco):
             code, out = run_cmd(["virsh", "vol-delete", disco])
             if code == 0:
