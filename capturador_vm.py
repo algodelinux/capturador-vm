@@ -139,17 +139,47 @@ def qemu_supports_record() -> bool:
 def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     """Captura la pantalla de una VM. Devuelve (ok, mensaje, comandos)."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = os.path.join(out_dir, f"captura-{vm}-{stamp}")
-    ppm = base + ".ppm"
-    png = base + ".png"
-    cmd = ["virsh", "qemu-monitor-command", vm, "--hmp", f"screendump {shlex.quote(ppm)}"]
+    png = os.path.join(out_dir, f"captura-{vm}-{stamp}.png")
+
+    # 1) Método preferido: "virsh screenshot". Usa la API de libvirt,
+    #    que recibe la imagen el propio cliente, así que los permisos
+    #    del proceso qemu no estorban, y devuelve PNG directamente.
+    cmd = ["virsh", "screenshot", vm, png]
     code, out = run_cmd(cmd)
-    if code != 0:
-        return False, f"[{vm}] Error en screendump: {out}", [shlex.join(cmd)]
-    if run_cmd(["convert", ppm, png])[0] == 0:
+    if code == 0 and os.path.exists(png):
+        return True, f"[{vm}] Captura guardada: {png}", [shlex.join(cmd)]
+    cmds = [shlex.join(cmd)]
+
+    # 2) Alternativa: screendump del monitor de QEMU. El volcado se
+    #    escribe en /tmp porque el proceso qemu no puede escribir en el
+    #    directorio personal del usuario.
+    ppm = f"/tmp/captura-{vm}-{stamp}.ppm"
+    cmd2 = ["virsh", "qemu-monitor-command", vm, "--hmp",
+            f"screendump {shlex.quote(ppm)}"]
+    code, out = run_cmd(cmd2)
+    cmds.append(shlex.join(cmd2))
+    if not os.path.exists(ppm):
+        return False, (
+            f"[{vm}] La captura no se generó (¿está la máquina en marcha?): {out}"
+        ), cmds
+
+    # 3) Convertir PPM a PNG (ImageMagick v7 'magick' o v6 'convert')
+    for tool in ("magick", "convert"):
+        if shutil.which(tool) and run_cmd([tool, ppm, png])[0] == 0:
+            run_cmd(["rm", "-f", ppm])
+            return True, f"[{vm}] Captura guardada: {png}", cmds + [
+                f"{tool} {shlex.quote(ppm)} {shlex.quote(png)}"
+            ]
+
+    # 4) Sin ImageMagick: dejar el PPM en el directorio de destino
+    dst = png[:-4] + ".ppm"
+    if run_cmd(["cp", ppm, dst])[0] == 0:
         run_cmd(["rm", "-f", ppm])
-        return True, f"[{vm}] Captura guardada: {png}", [shlex.join(cmd), f"convert {ppm} {png}"]
-    return True, f"[{vm}] Captura guardada (PPM): {ppm}", [shlex.join(cmd)]
+        return True, (
+            f"[{vm}] Captura guardada en PPM (instala imagemagick para "
+            f"obtener PNG): {dst}"
+        ), cmds + [f"cp {shlex.quote(ppm)} {shlex.quote(dst)}"]
+    return True, f"[{vm}] Captura guardada (PPM): {ppm}", cmds
 
 
 def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
