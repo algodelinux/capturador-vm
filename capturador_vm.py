@@ -1230,6 +1230,39 @@ class CapturadorApp(Gtk.Application):
         win.present()
 
 
+def cli_capture(args: list[str]) -> int:
+    """Modo comando: captura una VM sin abrir la interfaz.
+
+    Uso: capturador-vm --capturar <vm> [carpeta]
+
+    Pensado para atarlo a un atajo global del escritorio (p. ej. en Xfce:
+    Configuración > Teclado > Atajos de aplicaciones), de modo que se
+    pueda capturar aunque el foco esté en el visor (remote-viewer).
+    Devuelve 0 si la captura se guardó y 1 si falló.
+    """
+    if len(args) < 2:
+        print("Uso: capturador-vm --capturar <vm> [carpeta]")
+        return 2
+    vm = args[1]
+    out_dir = os.path.expanduser(args[2] if len(args) > 2 else "~/Vídeos")
+    if not os.path.isdir(out_dir):
+        out_dir = os.path.expanduser("~")
+    ok, msg, cmds = screenshot(vm, out_dir)
+    print(("✔ " if ok else "✖ ") + msg)
+    for c in cmds:
+        print("    $ " + c)
+    # Notificación visual del escritorio, si está disponible
+    if shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "Capturador VM",
+             "Captura guardada ✔" if ok else "Error en la captura ✖", msg],
+            check=False,
+        )
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--capturar":
+        raise SystemExit(cli_capture(sys.argv[2:]))
     app = CapturadorApp()
     app.run([])
