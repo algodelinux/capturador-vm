@@ -519,16 +519,22 @@ class VncClient:
     Raw. El teclado usa keysyms: el keyval de GDK vale tal cual.
     """
 
-    def __init__(self, host: str, port: str, on_init, on_rect, on_error) -> None:
+    def __init__(self, host: str, port: str, on_init, on_rect, on_error,
+                 on_log=None) -> None:
         self.host, self.port = host, port
         self.on_init = on_init      # on_init(ancho, alto)
         self.on_rect = on_rect      # on_rect(x, y, ancho, alto, bytes BGRX)
         self.on_error = on_error    # on_error(mensaje)
+        self.on_log = on_log        # on_log(mensaje de diagnóstico)
         self.sock = None
         self._open = False
         self._lock = threading.Lock()
         self.w = 0
         self.h = 0
+
+    def _log(self, msg: str) -> None:
+        if self.on_log:
+            self.on_log(msg)
 
     # ---------- API pública (misma cara que usan teclado y ratón) ----------
     def is_open(self) -> bool:
@@ -617,7 +623,14 @@ class VncClient:
         # para que las lecturas del protocolo sean bloqueantes y no revienten
         # a los 5 segundos por un servidor simplemente lento en saludar.
         self.sock.settimeout(None)
+        self._log(f"VNC: TCP conectado a {destino}")
+        # Al saludo sí le ponemos límite: si el servidor no responde en 8 s,
+        # es que algo lo tiene atascado (p. ej. otra conexión congelada
+        # reteniendo su única plaza de cliente).
+        self.sock.settimeout(8)
         self._recv(12)                       # versión RFB del servidor
+        self._log(f"VNC: saludo RFB recibido")
+        self.sock.settimeout(None)
         self.sock.sendall(b"RFB 003.008\n")   # la nuestra
         n = self._recv(1)[0]                  # tipos de seguridad ofrecidos
         tipos = self._recv(n) if n else b""
@@ -626,6 +639,7 @@ class VncClient:
                 "el servidor VNC exige autenticación; el visor solo "
                 "soporta VNC sin contraseña"
             )
+        self._log(f"VNC: auth 'ninguna' aceptada por el servidor")
         self.sock.sendall(b"\x01")            # elegimos 'ninguna'
         res = struct.unpack(">I", self._recv(4))[0]
         if res != 0:
@@ -635,6 +649,7 @@ class VncClient:
         nlen = struct.unpack(">I", self._recv(4))[0]
         if nlen:
             self._recv(nlen)                  # nombre del escritorio
+        self._log(f"VNC: escritorio {self.w}×{self.h}")
         # formato BGRX 32 bpp little-endian (el que ya pinta el visor)
         self.sock.sendall(struct.pack(
             ">B3xBBBBHHHBBB3x", 0,
@@ -806,6 +821,7 @@ class VMViewerWindow(Gtk.Window):
             on_init=self.on_vnc_init,
             on_rect=self.on_vnc_rect,
             on_error=self.on_vnc_error,
+            on_log=self.on_vnc_log,
         )
         threading.Thread(
             target=self.conn.run, daemon=True, name=f"vnc-{self.vm}"
@@ -841,10 +857,20 @@ class VMViewerWindow(Gtk.Window):
             self.vnc_buf[o:o + w * 4] = data[ini:ini + w * 4]
         self.dirty = True
 
+    def on_vnc_log(self, msg: str) -> None:
+        def ui() -> int:
+            self.main_win.log_msg(f"— [{self.vm}] {msg}")
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(ui)
+
     def on_vnc_error(self, msg: str) -> None:
         def ui() -> int:
             self.status.set_text("Desconectado de la máquina.")
-            self.main_win.log_msg(f"⚠ [{self.vm}] VNC: {msg}")
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] VNC: {msg}. Si hay otra ventana del visor "
+                "abierta, ciérrala: QEMU solo admite un cliente VNC."
+            )
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(ui)
