@@ -590,7 +590,7 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
-    overlay.set_overlay(vbox)
+    overlay.add_overlay(vbox)
 
     icon_lbl = Gtk.Label()
     icon_lbl.set_markup(f'<span foreground="#ffffff">{icon}\uFE0E</span>')
