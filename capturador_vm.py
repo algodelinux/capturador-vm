@@ -60,8 +60,8 @@ except (ValueError, ImportError):  # pragma: no cover
 
 try:
     gi.require_version("SpiceClientGtk", "3.0")
-    gi.require_version("SpiceClientGlib", "2.0")
-    from gi.repository import SpiceClientGlib, SpiceClientGtk  # type: ignore
+    gi.require_version("SpiceClientGLib", "2.0")
+    from gi.repository import SpiceClientGLib, SpiceClientGtk  # type: ignore
 
     HAVE_SPICE = True
 except Exception as _spice_err:  # noqa: BLE001
@@ -322,7 +322,7 @@ class VMPreviewWindow(Gtk.Window):
         viewer = None
         if scheme == "spice" and HAVE_SPICE:
             try:
-                session = SpiceClientGlib.Session()
+                session = SpiceClientGLib.Session()
                 session.set_property("uri", uri)
                 self.session = session
                 viewer = SpiceClientGtk.Display.new(session, 0)
@@ -369,11 +369,11 @@ class VMPreviewWindow(Gtk.Window):
     def on_channel_new(self, _session, channel) -> None:
         """Escucha el canal principal de SPICE para saber si la conexión
         se abre o falla, y lo anota en el registro de operaciones."""
-        if isinstance(channel, SpiceClientGlib.MainChannel):
+        if isinstance(channel, SpiceClientGLib.MainChannel):
             channel.connect_after("event", self.on_channel_event)
 
     def on_channel_event(self, _channel, event) -> None:
-        ev = SpiceClientGlib.ChannelEvent
+        ev = SpiceClientGLib.ChannelEvent
         if event == ev.SPICE_CHANNEL_OPENED:
             self.main_win.log_msg(f"✔ [{self.vm}] Visor conectado.")
             self.status.set_text("Conectado ✔")
