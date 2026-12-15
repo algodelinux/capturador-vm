@@ -1,3 +1,24 @@
+capturador-vm (1.4) unstable; urgency=medium
+
+  * Interfaz rediseñada: lista de máquinas moderna (Gtk.ListBox) con
+    nombre en negrita, estado con punto de color (verde/naranja/gris)
+    y página vacía con mensajes claros.
+  * Botones de acción en dos filas, con fondo de color dibujado en
+    código (Gtk.DrawingArea), sin depender del CSS del tema.
+  * El estado de las VMs se actualiza en la lista tras Iniciar,
+    Apagar y Forzar apagado (refresco inmediato y retardado para
+    el apagado ACPI).
+  * Nuevo botón Eliminar (virsh undefine) con diálogo de confirmación
+    y casilla opcional para borrar también el disco qcow2.
+  * Ver pantalla abre remote-viewer (virt-viewer) como proceso
+    externo: los widgets SPICE/VNC son GTK 3 y no pueden cargarse
+    en un proceso GTK 4. Dependencias actualizadas en consecuencia.
+  * Corregidos: lista vacía por TreeModelFilter, namespace SPICE
+    (SpiceClientGLib), atajo Ctrl+S, ShortcutController y fondo de
+    botones compatibles con PyGObject antiguo.
+
+ -- Esteban Manuel Navas Martin <esteban@aulasmentor.example>  Tue, 15 Dec 2026 18:30:00 +0100
+
 capturador-vm (1.3) unstable; urgency=medium
 
   * Validación previa al crear una VM: avisa con un mensaje claro si
