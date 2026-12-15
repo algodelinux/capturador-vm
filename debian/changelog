@@ -1,0 +1,7 @@
+capturador-vm (1.3) unstable; urgency=medium
+
+  * Validación previa al crear una VM: avisa con un mensaje claro si
+    ya existe una máquina con ese nombre o un disco sobrante de un
+    intento anterior, en lugar de fallar dentro de virt-install.
+
+ -- Esteban Manuel Navas Martin <esteban@aulasmentor.example>  Tue, 15 Dec 2026 11:00:00 +0100

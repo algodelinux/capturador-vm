@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Capturador VM
+GenericName=Gestor de capturas y grabaciones de VMs
+GenericName[en]=VM capture and recording manager
+Comment=Gestiona, visualiza, captura y graba máquinas virtuales
+Comment[en]=Manage, view, capture and record virtual machines
+Exec=capturador-vm
+Icon=capturador-vm
+Terminal=false
+Categories=System;Emulator;
+Keywords=virtual;machine;libvirt;qemu;kvm;screencast;recording;captura;grabacion;
+StartupNotify=true

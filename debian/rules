@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 755 capturador_vm.py \
+		debian/capturador-vm/usr/bin/capturador-vm
+	install -D -m 644 debian/capturador-vm.desktop \
+		debian/capturador-vm/usr/share/applications/capturador-vm.desktop
+	install -D -m 644 debian/capturador-vm.svg \
+		debian/capturador-vm/usr/share/icons/hicolor/scalable/apps/capturador-vm.svg

@@ -1,0 +1,28 @@
+Source: capturador-vm
+Section: admin
+Priority: optional
+Maintainer: Esteban Manuel Navas Martin <esteban@aulasmentor.example>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://aulasmentor.example/capturador-vm
+
+Package: capturador-vm
+Architecture: all
+Depends: ${misc:Depends},
+ python3,
+ python3-gi,
+ gir1.2-gtk-4.0,
+ libvirt-clients,
+ virtinst,
+ imagemagick,
+ gir1.2-spiceclientgtk-3.0,
+ gir1.2-spiceclientglib-2.0,
+ gir1.2-gtk-vnc-2.0
+Recommends: gir1.2-libadwaita-1
+Suggests: qemu-system-x86
+Description: Capturas de pantalla y grabación de vídeo de máquinas virtuales
+ Aplicación GTK para gestionar, visualizar, capturar y grabar
+ máquinas virtuales gestionadas por libvirt (GNOME Boxes, virt-manager, virsh).
+ Permite iniciar y apagar máquinas, crear máquinas nuevas desde una
+ ISO, ver su pantalla en directo (SPICE/VNC), capturar pantallas
+ (screendump a PNG) y grabar vídeo WebM, con selección múltiple.

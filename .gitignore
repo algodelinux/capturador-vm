@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+debian/capturador-vm/
+*.deb
+*.build
+*.changes
