@@ -232,19 +232,27 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
         if code == 0 and '"error"' not in out:
             return True, f"[{vm}] Grabando → {webm}", webm, "qmp"
 
-    # 2) VNC + ffmpeg: vídeo continuo sin tocar la interfaz
+    # 2) VNC + ffmpeg: vídeo continuo sin tocar la interfaz. Solo si el
+    # ffmpeg de esta distribución incluye el demuxer VNC (Debian/Ubuntu
+    # lo compila sin libvncclient y el indev "vnc" no existe: daría
+    # "Unknown input format" en silencio).
     uri = vm_display_uri(vm)
-    if (
-        uri
-        and uri.startswith("vnc://")
-        and shutil.which("ffmpeg") is not None
-    ):
-        return (
-            True,
-            f"[{vm}] Grabando vía VNC ({fps} fps) → {webm}",
-            webm,
-            "vnc",
-        )
+    if uri and uri.startswith("vnc://") and shutil.which("ffmpeg"):
+        try:
+            demuxers = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-demuxers"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        except Exception:  # noqa: BLE001
+            demuxers = ""
+        if re.search(r"\bvnc\b", demuxers):
+            return (
+                True,
+                f"[{vm}] Grabando vía VNC ({fps} fps) → {webm}",
+                webm,
+                "vnc",
+            )
+        # sin demuxer vnc: grabar por fotogramas (funciona igualmente)
 
     # 3) Plan C: fotogramas periódicos montados con ffmpeg
     if shutil.which("ffmpeg") is None:
@@ -860,12 +868,23 @@ class VMViewerWindow(Gtk.Window):
         GLib.idle_add(ui)
 
     def on_vnc_rect(self, x: int, y: int, w: int, h: int, data: bytes) -> None:
-        """Bloque de píxeles BGRX recibido (hilo VNC: solo buffers)."""
+        """Bloque de píxeles BGRX recibido (hilo VNC: solo buffers).
+
+        Recorte defensivo: si un rect cae (parcialmente) fuera del
+        framebuffer (cambios de modo de vídeo del invitado durante el
+        arranque), se recorta en vez de reventar el hilo VNC, que dejaría
+        la imagen congelada."""
+        if not self.vnc_buf or w <= 0 or h <= 0 or not self.fb_w:
+            return
         stride = self.fb_w * 4
-        for fila in range(h):
+        x = max(0, min(x, self.fb_w - 1))
+        y = max(0, min(y, self.fb_h - 1))
+        wc = min(w, self.fb_w - x)
+        hc = min(h, self.fb_h - y)
+        for fila in range(hc):
             o = (y + fila) * stride + x * 4
-            ini = fila * w * 4
-            self.vnc_buf[o:o + w * 4] = data[ini:ini + w * 4]
+            ini = fila * w * 4  # los datos mantienen su ancho original
+            self.vnc_buf[o:o + wc * 4] = data[ini:ini + wc * 4]
         self.dirty = True
 
     def on_vnc_log(self, msg: str) -> None:
