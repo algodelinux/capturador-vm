@@ -578,8 +578,16 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     overlay = Gtk.Overlay()
     color = hex_to_rgba(bg)
 
-    def draw_bg(_da, snapshot, width, height) -> None:
-        snapshot.append_color(color, Graphene.Rect().init(0.0, 0.0, width, height))
+    def draw_bg(_da, snap, width, height) -> None:
+        # GTK moderno pasa un Gdk.Snapshot; PyGObject antiguo pasa un
+        # cairo.Context. Se pinta el fondo de color con lo que llegue.
+        if hasattr(snap, "append_color"):
+            snap.append_color(color, Graphene.Rect().init(0.0, 0.0, width, height))
+        else:
+            cr = snap
+            cr.set_source_rgba(color.red, color.green, color.blue, color.alpha)
+            cr.rectangle(0.0, 0.0, width, height)
+            cr.fill()
 
     da = Gtk.DrawingArea()
     da.set_draw_func(draw_bg)
