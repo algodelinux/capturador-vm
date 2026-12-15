@@ -1664,22 +1664,49 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         rec: dict = {"webm": path, "mode": mode, "fps": fps}
         if mode == "vnc":
             uri = vm_display_uri(vm) or ""
-            host, _port = vnc_host_port(uri)
-            rec["proc"] = subprocess.Popen(
-                [
-                    "ffmpeg", "-y",
-                    "-f", "vnc",
-                    "-framerate", str(fps),
-                    "-i", host,
-                    "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
-                    "-deadline", "realtime", "-cpu-used", "5",
-                    "-pix_fmt", "yuv420p",
-                    path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
+            host, port = vnc_host_port(uri)
+            # ffmpeg escribe sus errores en un log: si la grabación
+            # fracasa (p. ej. no puede conectar al VNC), se verá el motivo
+            # en el registro de operaciones en vez de morir en silencio.
+            logf = tempfile.NamedTemporaryFile(
+                prefix=f"ffmpeg-{vm}-", suffix=".log", delete=False
             )
+            logf.close()
+            rec["log"] = logf.name
+            with open(logf.name, "w") as fh:
+                rec["proc"] = subprocess.Popen(
+                    [
+                        "ffmpeg", "-y",
+                        "-f", "vnc",
+                        "-framerate", str(fps),
+                        "-i", f"{host}:{port}",
+                        "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
+                        "-deadline", "realtime", "-cpu-used", "5",
+                        "-pix_fmt", "yuv420p",
+                        path,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=fh,
+                    start_new_session=True,
+                )
+
+            def _chequeo(_rec=rec, _vm=vm) -> bool:
+                if _rec["proc"].poll() is not None:
+                    detalle = ""
+                    try:
+                        with open(_rec["log"], errors="replace") as f:
+                            detalle = f.read()[-300:]
+                    except OSError:
+                        pass
+                    self.log_msg(
+                        f"✖ [{_vm}] ffmpeg no pudo grabar "
+                        f"(código {_rec['proc'].returncode}): {detalle}"
+                    )
+                    self.recordings.pop(_vm, None)
+                    self.set_rec_indicator(_vm, False)
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add_seconds(3, _chequeo)
         elif mode == "frames":
             rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
             rec["frames"] = 0
@@ -1705,11 +1732,19 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             rec["proc"].send_signal(signal.SIGINT)
             try:
                 rec["proc"].wait(timeout=15)
-                ok, msg = True, f"[{vm}] Grabación detenida y guardada."
             except subprocess.TimeoutExpired:  # por si se atranca
                 rec["proc"].kill()
-                ok, msg = True, (
-                    f"[{vm}] Grabación detenida (forzada) y guardada."
+            if os.path.exists(rec["webm"]) and os.path.getsize(rec["webm"]) > 0:
+                ok, msg = True, f"[{vm}] Grabación detenida y guardada."
+            else:
+                detalle = ""
+                try:
+                    with open(rec.get("log", ""), errors="replace") as f:
+                        detalle = f.read()[-300:]
+                except OSError:
+                    pass
+                ok, msg = False, (
+                    f"[{vm}] La grabación no produjo vídeo. {detalle}"
                 )
         else:
             rec["stop"].set()      # para el bucle de captura
