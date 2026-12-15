@@ -590,7 +590,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app)
         self.set_title("Capturador VM")
-        self.set_default_size(900, 640)
+        self.set_default_size(720, 640)
 
         self.recordings: dict[str, str] = {}  # vm -> archivo webm activo
         self.previews: list[Gtk.Window] = []  # ventanas de vista previa abiertas
@@ -675,64 +675,68 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.tree.set_has_tooltip(True)
         self.tree.connect("query-tooltip", self.on_tree_tooltip)
 
-        # ---- Barra de acciones ----
+        # ---- Barra de acciones en dos filas (ventana menos ancha) ----
         actions_frame = Gtk.Frame()
         box.append(actions_frame)
 
-        actions = Gtk.Box(spacing=6, homogeneous=True)
-        actions.set_margin_top(10)
-        actions.set_margin_bottom(10)
-        actions.set_margin_start(10)
-        actions.set_margin_end(10)
-        actions_frame.set_child(actions)
+        actions_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        actions_vbox.set_margin_top(10)
+        actions_vbox.set_margin_bottom(10)
+        actions_vbox.set_margin_start(10)
+        actions_vbox.set_margin_end(10)
+        actions_frame.set_child(actions_vbox)
 
-        # Grupo 1: gestión de máquinas
+        # Fila 1: gestión de máquinas
+        row_manage = Gtk.Box(spacing=6, homogeneous=True)
+        actions_vbox.append(row_manage)
+
         self.btn_start = make_vbutton(
             "media-playback-start-symbolic", "Iniciar", "Arrancar las máquinas seleccionadas",
             lambda *_: self.on_action("vm_start"))
         self.btn_start.get_style_context().add_class("suggested-action")
-        actions.append(self.btn_start)
+        row_manage.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
             "system-shutdown-symbolic", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
             lambda *_: self.on_action("vm_shutdown"))
-        actions.append(self.btn_shutdown)
+        row_manage.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
             "process-stop-symbolic", "Forzar apagado", "Apagado inmediato, solo si no responde",
             lambda *_: self.on_action("vm_force"))
         self.btn_force.get_style_context().add_class("destructive-action")
-        actions.append(self.btn_force)
+        row_manage.append(self.btn_force)
 
-        # Separador entre grupos
-        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        actions.append(sep)
+        actions_vbox.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        # Grupo 2: captura y grabación
+        # Fila 2: captura y grabación
+        row_capture = Gtk.Box(spacing=6, homogeneous=True)
+        actions_vbox.append(row_capture)
+
         self.btn_view = make_vbutton(
             "video-display-symbolic", "Ver pantalla", "Ver la pantalla de la máquina en directo",
             lambda *_: self.on_action("preview"))
-        actions.append(self.btn_view)
+        row_capture.append(self.btn_view)
 
         self.btn_shot = make_vbutton(
             "camera-photo-symbolic", "Capturar", "Guardar una captura PNG de las seleccionadas",
             lambda *_: self.on_action("shot"))
-        actions.append(self.btn_shot)
+        row_capture.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
             "media-record-symbolic", "Grabar", "Iniciar la grabación de vídeo (WebM)",
             lambda *_: self.on_action("rec_start"))
-        actions.append(self.btn_rec)
+        row_capture.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
             "media-playback-stop-symbolic", "Detener", "Detener las grabaciones en curso",
             lambda *_: self.on_action("rec_stop"))
-        actions.append(self.btn_stop)
+        row_capture.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
             "utilities-terminal-symbolic", "Comandos", "Mostrar los comandos virsh equivalentes",
             lambda *_: self.on_action("dry_run"))
-        actions.append(self.btn_copy)
+        row_capture.append(self.btn_copy)
 
         # ---- Registro plegable ----
         self.expander = Gtk.Expander(label="Registro de operaciones")
@@ -827,7 +831,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         vms = list_vms()
         if not vms:
             if announce:
-                self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
+                cmd = shlex.join([*virsh_prefix(), "list", "--all", "--name"])
+                self.log_msg(
+                    "No se encontraron VMs con: $ " + cmd + "\n"
+                    "¿Está libvirtd en marcha? (systemctl status libvirtd)"
+                )
             return
         for vm in vms:
             rec = "●" if vm["name"] in self.recordings else ""
@@ -839,7 +847,9 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 self.tree.get_selection().select_iter(itr)
         if announce:
             uri = " ".join(virsh_prefix()[1:]) or "(URI por defecto)"
-            self.log_msg(f"Cargadas {len(vms)} máquinas [{uri}].")
+            self.log_msg(f"Cargadas {len(vms)} máquinas [{uri}]:")
+            for vm in vms:
+                self.log_msg(f"    • {vm['name']} — {vm['state']}")
             if not qemu_supports_record():
                 ver = qemu_version() or "?"
                 self.log_msg(
