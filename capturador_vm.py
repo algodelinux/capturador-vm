@@ -643,6 +643,9 @@ class VncClient:
         if res != 0:
             raise ConnectionError("autenticación rechazada")
         self._log("VNC: auth 'ninguna' aceptada por el servidor")
+        # ClientInit: 1 byte (compartido=1). Sin este paso el servidor
+        # nunca envía el ServerInit: ambos se esperaban mutuamente.
+        self.sock.sendall(b"\x01")
         self.w, self.h = struct.unpack(">HH", self._recv(4))
         self._log(f"VNC: resolución {self.w}×{self.h}")
         self._recv(16)                        # formato del servidor
