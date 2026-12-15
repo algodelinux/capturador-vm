@@ -687,9 +687,16 @@ class VncClient:
                     x, y, rw, rh = struct.unpack(">HHHH", self._recv(8))
                     enc = struct.unpack(">i", self._recv(4))[0]
                     if enc == 0:            # Raw: píxeles BGRX
-                        self.on_rect(x, y, rw, rh, self._recv(rw * rh * 4))
+                        bloque = self._recv(rw * rh * 4)
+                        try:
+                            self.on_rect(x, y, rw, rh, bloque)
+                        except Exception as exc:  # noqa: BLE001
+                            # un rect malformado no puede matar la
+                            # conexión: se descarta y se sigue en vivo
+                            self._log(f"VNC: bloque descartado ({exc})")
                     elif enc == -223:       # nueva resolución del escritorio
                         self.w, self.h = rw, rh
+                        self._log(f"VNC: nueva resolución {rw}×{rh}")
                         self.on_init(rw, rh)
                     else:
                         raise ConnectionError(
