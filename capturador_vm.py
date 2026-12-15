@@ -578,7 +578,24 @@ class VncClient:
             self.on_error(str(exc))
 
     def _run(self) -> None:
-        self.sock = socket.create_connection((self.host, int(self.port)), 5)
+        destino = f"{self.host}:{self.port}"
+        ultimo = None
+        for intento in range(3):
+            try:
+                self.sock = socket.create_connection(
+                    (self.host, int(self.port)), 5
+                )
+                break
+            except OSError as exc:
+                ultimo = exc
+                if intento < 2:
+                    time.sleep(1)  # quizá otro cliente VNC aún se desconecta
+        else:
+            raise ConnectionError(
+                f"no se pudo conectar a {destino} ({ultimo}). Si hay una "
+                "grabación VNC activa u otro visor conectado, ciérralo: "
+                "QEMU solo admite un cliente VNC a la vez"
+            )
         self._recv(12)                       # versión RFB del servidor
         self.sock.sendall(b"RFB 003.008\n")   # la nuestra
         n = self._recv(1)[0]                  # tipos de seguridad ofrecidos
