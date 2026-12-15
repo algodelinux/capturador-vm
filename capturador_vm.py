@@ -485,13 +485,59 @@ class NewVMDialog(Gtk.Dialog):
         if not self.iso_path:
             self.on_created("✖ Selecciona una imagen ISO.")
             return
-        ok, msg, cmd = vm_create(
+        img = f"/var/lib/libvirt/images/{name}.qcow2"
+        # Disco sobrante de una máquina anterior: preguntar antes de
+        # borrarlo, en lugar de abortar la creación sin remedio.
+        if os.path.exists(img) and self.iso_path:
+            self._pend = (
+                name,
+                self.iso_path,
+                self.spin_ram.get_value_as_int(),
+                self.spin_disk.get_value_as_int(),
+                self.spin_cpu.get_value_as_int(),
+            )
+            dlg = Gtk.MessageDialog(
+                transient_for=self,
+                modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text=f"Ya existe el disco:\n{img}",
+                secondary_text=(
+                    "¿Eliminarlo y crear la máquina desde cero? "
+                    "El disco anterior se perderá."
+                ),
+            )
+            dlg.connect("response", self.on_disk_confirm)
+            dlg.present()
+            return
+        self.create_vm(
             name,
             self.iso_path,
             self.spin_ram.get_value_as_int(),
             self.spin_disk.get_value_as_int(),
             self.spin_cpu.get_value_as_int(),
         )
+
+    def on_disk_confirm(self, dialog: Gtk.Dialog, response: int) -> None:
+        dialog.destroy()
+        if response != Gtk.ResponseType.YES or not getattr(self, "_pend", None):
+            return
+        name, iso, ram, disk, cpus = self._pend
+        img = f"/var/lib/libvirt/images/{name}.qcow2"
+        # virsh vol-delete: la API de libvirt sí tiene permisos sobre
+        # /var/lib/libvirt/images (un "rm" del usuario fallaría).
+        code, out = run_cmd(["virsh", "vol-delete", img])
+        if code != 0:
+            self.on_created(
+                f"✖ No se pudo borrar el disco ({out.strip()}).\n"
+                f"    $ virsh vol-delete {shlex.quote(img)}"
+            )
+            return
+        self.on_created(f"✔ Disco anterior eliminado: {img}")
+        self.create_vm(name, iso, ram, disk, cpus)
+
+    def create_vm(self, name: str, iso: str, ram: int, disk: int, cpus: int) -> None:
+        ok, msg, cmd = vm_create(name, iso, ram, disk, cpus)
         self.on_created(("✔ " if ok else "✖ ") + msg + "\n    $ " + cmd)
         if ok:
             self.destroy()
