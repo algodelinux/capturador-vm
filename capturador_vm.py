@@ -556,6 +556,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.set_default_size(900, 640)
 
         self.recordings: dict[str, str] = {}  # vm -> archivo webm activo
+        self.all_vms: list[dict[str, str]] = []  # caché de la última carga
         self.previews: list[Gtk.Window] = []  # ventanas de vista previa abiertas
         self.out_dir = os.path.expanduser("~/Vídeos")
         if not os.path.isdir(self.out_dir):
@@ -616,9 +617,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         frame_list.set_child(scrolled)
 
         self.store = Gtk.ListStore(str, str, str)
-        self.filter = self.store.filter_new()
-        self.filter.set_visible_func(self._visible)
-        self.tree = Gtk.TreeView(model=self.filter)
+        self.tree = Gtk.TreeView(model=self.store)
         self.tree.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
 
         col_name = Gtk.TreeViewColumn("Máquina virtual", Gtk.CellRendererText(), text=0)
@@ -745,15 +744,21 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         return True
 
     # ------------------------------------------------------------------
-    def _visible(self, model, itr) -> bool:
-        """Filtro del buscador: muestra las VMs cuyo nombre coincide."""
-        text = self.search.get_text().strip().lower()
-        if not text:
-            return True
-        return text in model.get_value(itr, 0).lower()
-
     def refilter(self) -> None:
-        self.filter.refilter()
+        """Reconstruye la lista aplicando el filtro del buscador.
+
+        Se guarda la lista completa en self.all_vms y aquí se copian al
+        modelo solo las que coinciden con el texto buscado. Este enfoque
+        directo evita TreeModelFilter, que en algunos sistemas ocultaba
+        todas las filas aunque la función de visibilidad dijera True.
+        """
+        text = self.search.get_text().strip().lower()
+        self.store.clear()
+        for vm in self.all_vms:
+            if text and text not in vm["name"].lower():
+                continue
+            rec = "⏺" if vm["name"] in self.recordings else ""
+            self.store.append([vm["name"], vm["state"], rec])
 
     # ------------------------------------------------------------------
     def log_msg(self, text: str) -> None:
@@ -766,15 +771,12 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
     # ------------------------------------------------------------------
     def load_vms(self) -> None:
-        self.store.clear()
-        vms = list_vms()
-        if not vms:
+        self.all_vms = list_vms()
+        self.refilter()
+        if not self.all_vms:
             self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
             return
-        for vm in vms:
-            rec = "⏺" if vm["name"] in self.recordings else ""
-            self.store.append([vm["name"], vm["state"], rec])
-        self.log_msg(f"Cargadas {len(vms)} máquinas.")
+        self.log_msg(f"Cargadas {len(self.all_vms)} máquinas.")
         if not qemu_supports_record():
             ver = qemu_version() or "?"
             self.log_msg(
