@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shlex
 import signal
 import shutil
@@ -75,8 +76,9 @@ try:
 except (ValueError, ImportError):
     HAVE_GVNC = False
 
-# Nota: la interacción con SPICE pura solo es posible vía remote-viewer
-# (paquete virt-viewer) como proceso externo.
+# Nota: las máquinas con gráficos SPICE se pueden reconfigurar a VNC
+# local (127.0.0.1) con vm_switch_to_vnc() para controlarlas desde el
+# visor de la propia aplicación.
 
 JOB_ID = "capturador-vm"
 
@@ -386,6 +388,36 @@ def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
     return True, msg, cmd_str
 
 
+def vm_switch_to_vnc(vm: str) -> tuple[bool, str]:
+    """Reconfigura los gráficos de una VM de SPICE a VNC local
+    (127.0.0.1, solo en local). Aplica en el siguiente arranque."""
+    code, xml = run_cmd(["virsh", "dumpxml", "--inactive", vm])
+    if code != 0:
+        code, xml = run_cmd(["virsh", "dumpxml", vm])
+        if code != 0:
+            return False, f"[{vm}] No se pudo leer la definición: {xml}"
+    nuevo, n = re.sub(
+        r"<graphics type='spice'.*?(/>|</graphics>)",
+        "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>",
+        xml, count=1, flags=re.DOTALL,
+    )
+    if n == 0:
+        return False, f"[{vm}] No hay gráficos SPICE en la definición."
+    f = tempfile.NamedTemporaryFile(
+        "w", suffix=".xml", delete=False, encoding="utf-8"
+    )
+    f.write(nuevo)
+    f.close()
+    code, out = run_cmd(["virsh", "define", f.name])
+    os.unlink(f.name)
+    if code != 0:
+        return False, f"[{vm}] Error al redefinir la máquina: {out}"
+    return True, (
+        f"[{vm}] Gráficos convertidos a VNC local (127.0.0.1). Si la "
+        "máquina está en marcha, apágala y arráncala para aplicarlo."
+    )
+
+
 def vm_create(
     name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int
 ) -> tuple[bool, str, str]:
@@ -456,9 +488,10 @@ class VMViewerWindow(Gtk.Window):
     """Visor de la pantalla de una VM.
 
     Con GVnc (paquete gir1.2-gvnc-1.0) y gráficos VNC es interactivo:
-    teclado y ratón llegan a la máquina. Sin GVnc, o con SPICE, se
-    degrada a refresco periódico de la imagen (no interactivo) y el
-    botón "Interactuar" abre remote-viewer.
+    teclado y ratón llegan a la máquina. Con SPICE, el botón
+    "Convertir a VNC" reconfigura la máquina para que también sea
+    controlable desde esta ventana (aplica al reiniciarla). Sin GVnc
+    se degrada a refresco periódico de la imagen (no interactivo).
 
     Atajos en esta ventana (siempre, también en modo interactivo):
       Ctrl+S: captura de pantalla (también durante una grabación)
@@ -473,14 +506,20 @@ class VMViewerWindow(Gtk.Window):
         self.vm = vm
         self.main_win = main_win
         self.uri = uri or ""
+        self.conn = None
+        # interactivo solo es posible con GVnc + gráficos VNC
+        self.interactive = bool(HAVE_GVNC and self.uri.startswith("vnc://"))
 
         header = Gtk.HeaderBar()
-        btn_open = Gtk.Button(label="🖥 Interactuar")
-        btn_open.set_tooltip_text(
-            "Abrir remote-viewer para manejar la máquina (útil en SPICE)"
-        )
-        btn_open.connect("clicked", self.on_open_interactive)
-        header.pack_start(btn_open)
+        if not self.interactive and not self.uri.startswith("vnc://"):
+            btn_conv = Gtk.Button(label="🔄 Convertir a VNC")
+            btn_conv.set_tooltip_text(
+                "Reconfigura la máquina con VNC local (127.0.0.1) para "
+                "poder controlar su teclado y ratón desde esta ventana. "
+                "Si está en marcha, apágala y arráncala tras convertir."
+            )
+            btn_conv.connect("clicked", self.on_convert_vnc)
+            header.pack_start(btn_conv)
 
         self.btn_rec = Gtk.Button(label="⏺ Grabar (Ctrl+R)")
         self.btn_rec.set_tooltip_text("Iniciar o detener la grabación")
@@ -508,13 +547,11 @@ class VMViewerWindow(Gtk.Window):
         self.set_child(box)
 
         # --- conexión VNC interactiva (si es posible) ---
-        self.conn = None
-        self.interactive = False
-        if HAVE_GVNC and self.uri.startswith("vnc://"):
+        if self.interactive:
             try:
                 self._setup_gvnc()
-                self.interactive = True
             except Exception as exc:  # noqa: BLE001
+                self.interactive = False
                 self.main_win.log_msg(
                     f"⚠ [{vm}] Visor interactivo no disponible ({exc}); "
                     "se usa el modo refresco. ¿Está instalado gir1.2-gvnc-1.0?"
@@ -816,30 +853,16 @@ class VMViewerWindow(Gtk.Window):
             "⏹ Detener (Ctrl+T)" if grabando else "⏺ Grabar (Ctrl+R)"
         )
 
-    def on_open_interactive(self, *_args) -> None:
-        """Abre remote-viewer (interacción nativa, imprescindible en SPICE)."""
-        if not self.uri:
-            self.main_win.log_msg(
-                f"⚠ [{self.vm}] Sin URI de pantalla. ¿Está en ejecución?"
-            )
-            return
-        if shutil.which("remote-viewer") is None:
-            self.main_win.log_msg(
-                f"⚠ [{self.vm}] Falta el visor. Instálalo con: "
-                "sudo apt install virt-viewer"
-            )
-            return
-        try:
-            subprocess.Popen(
-                ["remote-viewer", self.uri], start_new_session=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            self.main_win.log_msg(
-                f"✔ [{self.vm}] Visor interactivo abierto: {self.uri}"
-            )
-        except OSError as exc:  # noqa: BLE001
-            self.main_win.log_msg(
-                f"✖ [{self.vm}] No se pudo abrir el visor: {exc}"
+    def on_convert_vnc(self, *_args) -> None:
+        """Reconfigura la máquina de SPICE a VNC local para que esta
+        ventana pueda controlar su teclado y ratón."""
+        ok, msg = vm_switch_to_vnc(self.vm)
+        self.main_win.log_msg(("✔ " if ok else "✖ ") + msg)
+        if ok:
+            self.status.set_text(
+                "Máquina convertida a VNC (127.0.0.1). Si estaba en "
+                "marcha, apágala y arráncala; luego vuelve a abrir "
+                "esta ventana para controlarla."
             )
 
     # ---- atajos del modo refresco ----
