@@ -201,6 +201,22 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
     return True, f"[{vm}] Apagado ACPI solicitado (el sistema se cierra con calma).", cmd_str
 
 
+def vm_delete(vm: str) -> tuple[bool, str, str]:
+    """Elimina la definición de una VM (virsh undefine).
+    El disco qcow2 y las capturas NO se borran. Devuelve (ok, mensaje, comando)."""
+    cmd = ["virsh", "undefine", vm]
+    code, out = run_cmd(cmd)
+    cmd_str = shlex.join(cmd)
+    if code != 0:
+        return False, f"[{vm}] Error al eliminar: {out}", cmd_str
+    return (
+        True,
+        f"[{vm}] Máquina eliminada de libvirt. El disco se conserva en "
+        "/var/lib/libvirt/images/ (bórralo a mano si ya no lo quieres).",
+        cmd_str,
+    )
+
+
 def vm_create(
     name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int
 ) -> tuple[bool, str, str]:
@@ -577,6 +593,12 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             lambda *_: self.on_action("preview"), bg="#3584e4")
         row_manage.append(self.btn_view)
 
+        self.btn_delete = make_vbutton(
+            "🗑", "Eliminar", "Eliminar las máquinas seleccionadas de libvirt "
+            "(virsh undefine); los discos se conservan",
+            lambda *_: self.on_action("vm_delete"), bg="#a51d2d")
+        row_manage.append(self.btn_delete)
+
         # Fila 2: captura y grabación (botones centrados, tamaño natural)
         row_capture = Gtk.Box(spacing=8)
         row_capture.set_halign(Gtk.Align.CENTER)
@@ -894,6 +916,38 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                     # refresca el estado ahora y otra vez pasados 6 s.
                     self.refresh_states()
                     GLib.timeout_add_seconds(6, self._delayed_refresh_states)
+            elif action == "vm_delete":
+                if vm in self.recordings:
+                    self.log_msg(
+                        f"⚠ [{vm}] Hay una grabación en curso. Deten la grabación "
+                        "antes de eliminar la máquina."
+                    )
+                    continue
+                # Confirmación antes de eliminar: sin sustos
+                dlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.YES_NO,
+                    text=f"¿Eliminar la máquina '{vm}'?",
+                    secondary_text=(
+                        "Se quitará de libvirt (virsh undefine). Los discos y "
+                        "las capturas se conservan. Se puede deshacer solo "
+                        "recreando la máquina."
+                    ),
+                )
+
+                def on_del_response(dialog, response, vm=vm) -> None:
+                    dialog.destroy()
+                    if response != Gtk.ResponseType.YES:
+                        return
+                    ok, msg, cmd = vm_delete(vm)
+                    self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
+                    if ok:
+                        self.load_vms()
+
+                dlg.connect("response", on_del_response)
+                dlg.present()
             elif action == "dry_run":
                 self.log_msg(f"— Comandos equivalentes para '{vm}':")
                 self.log_msg(
