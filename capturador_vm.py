@@ -321,7 +321,9 @@ class VMPreviewWindow(Gtk.Window):
         self.main_win = main_win
 
         header = Gtk.HeaderBar()
-        btn_shot = Gtk.Button(label="📸 Capturar ahora")
+        btn_shot = Gtk.Button(
+            icon_name="camera-photo-symbolic", label="Capturar ahora"
+        )
         btn_shot.set_tooltip_text("Capturar el fotograma actual (Ctrl+S)")
         btn_shot.connect("clicked", self.on_capture)
         header.pack_end(btn_shot)
@@ -559,7 +561,12 @@ class NewVMDialog(Gtk.Dialog):
 # Interfaz gráfica
 # ----------------------------------------------------------------------------
 def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
-    """Botón grande y claro: icono encima y texto debajo (estilo GNOME)."""
+    """Botón grande y claro: icono del tema encima y texto debajo (estilo GNOME).
+
+    Se usa Gtk.Image con nombre de icono del tema en lugar de un emoji:
+    los emoji (👁, ⏺…) dependen de las fuentes instaladas y pueden
+    mostrarse en blanco.
+    """
     btn = Gtk.Button()
     btn.set_tooltip_text(tooltip)
     btn.connect("clicked", cb)
@@ -568,9 +575,10 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
-    icon_lbl = Gtk.Label(label=icon)
-    icon_lbl.set_halign(Gtk.Align.CENTER)
-    vbox.append(icon_lbl)
+    icon_img = Gtk.Image.new_from_icon_name(icon)
+    icon_img.set_pixel_size(32)
+    icon_img.set_halign(Gtk.Align.CENTER)
+    vbox.append(icon_img)
     text_lbl = Gtk.Label(label=label)
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
@@ -680,18 +688,18 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         # Grupo 1: gestión de máquinas
         self.btn_start = make_vbutton(
-            "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
+            "media-playback-start-symbolic", "Iniciar", "Arrancar las máquinas seleccionadas",
             lambda *_: self.on_action("vm_start"))
         self.btn_start.get_style_context().add_class("suggested-action")
         actions.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
-            "⏻", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
+            "system-shutdown-symbolic", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
             lambda *_: self.on_action("vm_shutdown"))
         actions.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
-            "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
+            "process-stop-symbolic", "Forzar apagado", "Apagado inmediato, solo si no responde",
             lambda *_: self.on_action("vm_force"))
         self.btn_force.get_style_context().add_class("destructive-action")
         actions.append(self.btn_force)
@@ -702,27 +710,27 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         # Grupo 2: captura y grabación
         self.btn_view = make_vbutton(
-            "👁", "Ver pantalla", "Ver la pantalla de la máquina en directo",
+            "video-display-symbolic", "Ver pantalla", "Ver la pantalla de la máquina en directo",
             lambda *_: self.on_action("preview"))
         actions.append(self.btn_view)
 
         self.btn_shot = make_vbutton(
-            "📸", "Capturar", "Guardar una captura PNG de las seleccionadas",
+            "camera-photo-symbolic", "Capturar", "Guardar una captura PNG de las seleccionadas",
             lambda *_: self.on_action("shot"))
         actions.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
-            "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
+            "media-record-symbolic", "Grabar", "Iniciar la grabación de vídeo (WebM)",
             lambda *_: self.on_action("rec_start"))
         actions.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
-            "⏹", "Detener", "Detener las grabaciones en curso",
+            "media-playback-stop-symbolic", "Detener", "Detener las grabaciones en curso",
             lambda *_: self.on_action("rec_stop"))
         actions.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
-            "📋", "Comandos", "Mostrar los comandos virsh equivalentes",
+            "utilities-terminal-symbolic", "Comandos", "Mostrar los comandos virsh equivalentes",
             lambda *_: self.on_action("dry_run"))
         actions.append(self.btn_copy)
 
@@ -784,7 +792,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         rec = model.get_value(itr, 2)
         texto = f"{name} — {state}"
         if rec:
-            texto += "\n⏺ Grabación de vídeo en curso"
+            texto += "\n● Grabación de vídeo en curso"
         tooltip.set_text(texto)
         return True
 
@@ -822,7 +830,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
             return
         for vm in vms:
-            rec = "⏺" if vm["name"] in self.recordings else ""
+            rec = "●" if vm["name"] in self.recordings else ""
             state = str(vm["state"])
             if vm.get("persistent") is False:
                 state += " · transitorio"
@@ -844,7 +852,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         """Actualiza el indicador ⏺ de una VM en la lista."""
         for row in self.store:
             if row[0] == vm:
-                row[2] = "⏺" if recording else ""
+                row[2] = "●" if recording else ""
 
     # ------------------------------------------------------------------
     def selected_vms(self) -> list[str]:
