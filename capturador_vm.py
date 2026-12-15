@@ -1817,7 +1817,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 )
                 img = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
                 if os.path.exists(img):
-                    dlg.format_secondary_text(
+                    dlg.set_property(
+                        "secondary-text",
                         f"Se quitará de libvirt (virsh undefine) y se "
                         f"borrará su disco:\n{img}\n"
                         "Esta acción no se puede deshacer."
