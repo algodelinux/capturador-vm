@@ -4,4 +4,20 @@ capturador-vm (1.3) unstable; urgency=medium
     ya existe una máquina con ese nombre o un disco sobrante de un
     intento anterior, en lugar de fallar dentro de virt-install.
 
+capturador-vm (1.2) unstable; urgency=medium
+
+  * Corregido: los selectores de archivos (ISO y carpeta de destino)
+    no se abrían en escritorios sin xdg-desktop-portal (p. ej. Xfce).
+    Sustituido Gtk.FileChooserNative por Gtk.FileChooserDialog.
+
+capturador-vm (1.1) unstable; urgency=medium
+
+  * Dependencia SPICE corregida: gir1.2-spiceclientgtk-3.0.
+  * El código pide el namespace SpiceClientGtk 3.0 correcto.
+
+capturador-vm (1.0) unstable; urgency=medium
+
+  * Initial release: gestión, visor SPICE/VNC, capturas, grabación
+    WebM, creación de VMs desde ISO y selección múltiple.
+
  -- Esteban Manuel Navas Martin <esteban@aulasmentor.example>  Tue, 15 Dec 2026 11:00:00 +0100

@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Esteban Manuel Navas Martin <esteban@aulasmentor.example>
 Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.7.0
-Homepage: https://aulasmentor.example/capturador-vm
+Homepage: https://github.com/algodelinux/capturador-vm
 
 Package: capturador-vm
 Architecture: all
