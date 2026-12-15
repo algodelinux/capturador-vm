@@ -896,12 +896,14 @@ class VMViewerWindow(Gtk.Window):
         w, h = self.fb_w, self.fb_h
         stride = self.fb_w * 4
         try:
-            # QEMU entrega los píxeles como RGBX (byte 0 = rojo, byte 3
-            # sin usar). Se entrega el buffer COMPLETO de 4 bytes por
-            # píxel como RGBA con alfa opaco: recortar a 3 bytes con
-            # stride de 4 hacía al Pixbuf leer memoria de más (rayas
-            # verticales y basura en pantalla).
+            # Los píxeles llegan como BGRX (byte 0 = azul, byte 2 = rojo):
+            # se cruzan los canales rojo y azul para el RGBA del Pixbuf.
+            # Se entrega el buffer COMPLETO de 4 bytes por píxel con alfa
+            # opaco: recortar a 3 bytes con stride de 4 hacía al Pixbuf
+            # leer memoria de más (rayas verticales y basura en pantalla).
             buf = bytearray(data)
+            buf[0::4] = data[2::4]  # R <- byte 2
+            buf[2::4] = data[0::4]  # B <- byte 0
             buf[3::4] = b"\xff" * (w * h)  # alfa: opaco
             pixbuf = GdkPixbuf.Pixbuf.new_from_data(
                 bytes(buf),
