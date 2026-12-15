@@ -624,32 +624,40 @@ class VncClient:
         # a los 5 segundos por un servidor simplemente lento en saludar.
         self.sock.settimeout(None)
         self._log(f"VNC: TCP conectado a {destino}")
-        # Al saludo sí le ponemos límite: si el servidor no responde en 8 s,
-        # es que algo lo tiene atascado (p. ej. otra conexión congelada
-        # reteniendo su única plaza de cliente).
+        # Todo el saludo con límite de 8 s por paso: si el servidor no
+        # responde, diagnóstico claro en vez de bloqueo infinito.
         self.sock.settimeout(8)
         self._recv(12)                       # versión RFB del servidor
         self._log(f"VNC: saludo RFB recibido")
-        self.sock.settimeout(None)
         self.sock.sendall(b"RFB 003.008\n")   # la nuestra
         n = self._recv(1)[0]                  # tipos de seguridad ofrecidos
         tipos = self._recv(n) if n else b""
+        self._log(f"VNC: tipos de auth ofrecidos: {list(tipos)}")
         if 1 not in tipos:                    # 1 = sin autenticación
             raise ConnectionError(
                 "el servidor VNC exige autenticación; el visor solo "
                 "soporta VNC sin contraseña"
             )
-        self._log(f"VNC: auth 'ninguna' aceptada por el servidor")
         self.sock.sendall(b"\x01")            # elegimos 'ninguna'
         res = struct.unpack(">I", self._recv(4))[0]
         if res != 0:
             raise ConnectionError("autenticación rechazada")
+        self._log("VNC: auth 'ninguna' aceptada por el servidor")
         self.w, self.h = struct.unpack(">HH", self._recv(4))
+        self._log(f"VNC: resolución {self.w}×{self.h}")
         self._recv(16)                        # formato del servidor
+        self._log("VNC: formato de píxel del servidor leído")
         nlen = struct.unpack(">I", self._recv(4))[0]
+        if nlen > 4096:
+            raise ConnectionError(
+                f"protocolo desalineado (nombre de {nlen} bytes): "
+                "el servidor y el visor no hablan el mismo dialecto"
+            )
         if nlen:
             self._recv(nlen)                  # nombre del escritorio
-        self._log(f"VNC: escritorio {self.w}×{self.h}")
+        self._log(f"VNC: escritorio listo ({self.w}×{self.h})")
+        # En marcha: ya sin límites, lecturas bloqueantes de por vida
+        self.sock.settimeout(None)
         # formato BGRX 32 bpp little-endian (el que ya pinta el visor)
         self.sock.sendall(struct.pack(
             ">B3xBBBBHHHBBB3x", 0,
