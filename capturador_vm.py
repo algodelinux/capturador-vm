@@ -595,9 +595,7 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
 
     da = Gtk.DrawingArea()
     da.set_draw_func(draw_bg)
-    da.set_hexpand(True)
-    da.set_vexpand(True)
-    da.set_size_request(150, 90)
+    da.set_size_request(140, 80)
     overlay.set_child(da)
 
     # Contenido encima del fondo: icono y texto en blanco, centrados.
@@ -606,17 +604,17 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     vbox.set_valign(Gtk.Align.CENTER)
     overlay.add_overlay(vbox)
 
-    # Tamaños en unidades Pango (1 punto = 1024): icono ~18 pt,
-    # texto ~13 pt en negrita, para botones bien visibles.
+    # Tamaños en unidades Pango (1 punto = 1024): icono ~16 pt,
+    # texto ~12 pt en negrita, para botones proporcionados.
     icon_lbl = Gtk.Label()
     icon_lbl.set_markup(
-        f'<span foreground="#ffffff" font_size="18432">{icon}\uFE0E</span>'
+        f'<span foreground="#ffffff" font_size="16384">{icon}\uFE0E</span>'
     )
     icon_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(icon_lbl)
     text_lbl = Gtk.Label()
     text_lbl.set_markup(
-        f'<span foreground="#ffffff" font_size="13312"><b>{label}</b></span>'
+        f'<span foreground="#ffffff" font_size="12288"><b>{label}</b></span>'
     )
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
@@ -715,8 +713,9 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         actions.set_margin_end(10)
         actions_frame.set_child(actions)
 
-        # Fila 1: gestión de máquinas
-        row_manage = Gtk.Box(spacing=6, homogeneous=True)
+        # Fila 1: gestión de máquinas (botones centrados, tamaño natural)
+        row_manage = Gtk.Box(spacing=8)
+        row_manage.set_halign(Gtk.Align.CENTER)
         actions.append(row_manage)
 
         self.btn_start = make_vbutton(
@@ -739,8 +738,9 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             lambda *_: self.on_action("preview"), bg="#3584e4")
         row_manage.append(self.btn_view)
 
-        # Fila 2: captura y grabación
-        row_capture = Gtk.Box(spacing=6, homogeneous=True)
+        # Fila 2: captura y grabación (botones centrados, tamaño natural)
+        row_capture = Gtk.Box(spacing=8)
+        row_capture.set_halign(Gtk.Align.CENTER)
         actions.append(row_capture)
 
         self.btn_shot = make_vbutton(
