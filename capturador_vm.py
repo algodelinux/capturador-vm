@@ -32,6 +32,7 @@ Uso:
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shlex
 import signal
@@ -54,7 +55,7 @@ try:
 except (ValueError, ImportError):
     HAVE_ADW = False
 
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 try:
     gi.require_version("Graphene", "1.0")
@@ -62,11 +63,20 @@ try:
 except (ValueError, ImportError):  # pragma: no cover
     Graphene = None
 
-# Nota: el visor de pantallas se abre con remote-viewer (paquete
-# virt-viewer) como proceso externo. Los widgets SPICE/VNC de GTK
-# (SpiceClientGtk, GtkVnc) son para GTK 3 y no pueden cargarse en un
-# proceso GTK 4: "Requiring namespace 'Gtk' version '3.0', but '4.0'
-# is already loaded".
+# GVnc: cliente del protocolo VNC puro (sin widgets de GTK 3), del paquete
+# gir1.2-gvnc-1.0. Permite un visor interactivo dentro de la app: los
+# widgets SPICE/VNC de GTK 3 (SpiceClientGtk, GtkVnc) no pueden cargarse
+# en un proceso GTK 4.
+try:
+    gi.require_version("GVnc", "1.0")
+    from gi.repository import GVnc  # type: ignore
+
+    HAVE_GVNC = True
+except (ValueError, ImportError):
+    HAVE_GVNC = False
+
+# Nota: la interacción con SPICE pura solo es posible vía remote-viewer
+# (paquete virt-viewer) como proceso externo.
 
 JOB_ID = "capturador-vm"
 
@@ -443,29 +453,31 @@ def vm_display_uri(vm: str) -> str | None:
 # Visor en vivo de la pantalla de una VM (con atajos de captura y grabación)
 # ----------------------------------------------------------------------------
 class VMViewerWindow(Gtk.Window):
-    """Muestra la pantalla de una VM actualizándose en directo.
+    """Visor de la pantalla de una VM.
 
-    No es interactivo (GTK 4 no puede incrustar los widgets VNC/SPICE,
-    que son GTK 3): para usar la máquina con teclado y ratón, el botón
-    "Interactuar" abre remote-viewer.
+    Con GVnc (paquete gir1.2-gvnc-1.0) y gráficos VNC es interactivo:
+    teclado y ratón llegan a la máquina. Sin GVnc, o con SPICE, se
+    degrada a refresco periódico de la imagen (no interactivo) y el
+    botón "Interactuar" abre remote-viewer.
 
-    Atajos en esta ventana:
+    Atajos en esta ventana (siempre, también en modo interactivo):
       Ctrl+S: captura de pantalla (también durante una grabación)
       Ctrl+R: iniciar grabación
       Ctrl+T: detener grabación
     """
 
-    def __init__(self, app: Gtk.Application, vm: str, main_win) -> None:
+    def __init__(self, app: Gtk.Application, vm: str, main_win, uri: str | None) -> None:
         super().__init__(application=app)
-        self.set_title(f"Pantalla de {vm} (en vivo)")
+        self.set_title(f"Pantalla de {vm}")
         self.set_default_size(880, 620)
         self.vm = vm
         self.main_win = main_win
+        self.uri = uri or ""
 
         header = Gtk.HeaderBar()
         btn_open = Gtk.Button(label="🖥 Interactuar")
         btn_open.set_tooltip_text(
-            "Abrir remote-viewer para manejar la máquina con teclado y ratón"
+            "Abrir remote-viewer para manejar la máquina (útil en SPICE)"
         )
         btn_open.connect("clicked", self.on_open_interactive)
         header.pack_start(btn_open)
@@ -481,23 +493,6 @@ class VMViewerWindow(Gtk.Window):
         header.pack_end(btn_shot)
         self.set_titlebar(header)
 
-        # Atajos de teclado de la ventana
-        ctrl = Gtk.ShortcutController()
-        for key, cb in (
-            (Gdk.KEY_s, self.on_key_shot),
-            (Gdk.KEY_r, self.on_key_rec),
-            (Gdk.KEY_t, self.on_key_stop),
-        ):
-            sc = Gtk.Shortcut(
-                trigger=Gtk.KeyvalTrigger(
-                    keyval=key,
-                    modifiers=Gdk.ModifierType.CONTROL_MASK,
-                ),
-                action=Gtk.CallbackAction.new(cb),
-            )
-            ctrl.add_shortcut(sc)
-        self.add_controller(ctrl)
-
         self.picture = Gtk.Picture()
         self.picture.set_hexpand(True)
         self.picture.set_vexpand(True)
@@ -512,16 +507,252 @@ class VMViewerWindow(Gtk.Window):
         box.append(self.status)
         self.set_child(box)
 
-        # Refresco en segundo plano: la captura bloquea, no puede ir
-        # en el hilo de la interfaz. 2 fotogramas por segundo.
-        self.stop = threading.Event()
-        self.frame_file: str = ""
-        self.thread = threading.Thread(target=self._loop, daemon=True)
-        self.thread.start()
+        # --- conexión VNC interactiva (si es posible) ---
+        self.conn = None
+        self.interactive = False
+        if HAVE_GVNC and self.uri.startswith("vnc://"):
+            try:
+                self._setup_gvnc()
+                self.interactive = True
+            except Exception as exc:  # noqa: BLE001
+                self.main_win.log_msg(
+                    f"⚠ [{vm}] Visor interactivo no disponible ({exc}); "
+                    "se usa el modo refresco. ¿Está instalado gir1.2-gvnc-1.0?"
+                )
+
+        # --- teclado: en interactivo lo lleva la VM salvo nuestros atajos;
+        #     en refresco funcionan los atajos del controlador de abajo ---
+        if self.interactive:
+            keyc = Gtk.EventControllerKey()
+            keyc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            keyc.connect("key-pressed", self.on_key_pressed)
+            keyc.connect("key-released", self.on_key_released)
+            self.add_controller(keyc)
+        else:
+            ctrl = Gtk.ShortcutController()
+            for key, cb in (
+                (Gdk.KEY_s, self.on_key_shot),
+                (Gdk.KEY_r, self.on_key_rec),
+                (Gdk.KEY_t, self.on_key_stop),
+            ):
+                sc = Gtk.Shortcut(
+                    trigger=Gtk.KeyvalTrigger(
+                        keyval=key,
+                        modifiers=Gdk.ModifierType.CONTROL_MASK,
+                    ),
+                    action=Gtk.CallbackAction.new(cb),
+                )
+                ctrl.add_shortcut(sc)
+            self.add_controller(ctrl)
+
+        # --- ratón (solo interactivo) ---
+        if self.interactive:
+            self.btn_mask = 0
+            click = Gtk.GestureClick()
+            click.connect("pressed", self.on_click_pressed)
+            click.connect("released", self.on_click_released)
+            self.picture.add_controller(click)
+            motion = Gtk.EventControllerMotion()
+            motion.connect("motion", self.on_motion)
+            self.picture.add_controller(motion)
+
+        # --- modo refresco (sin GVnc o SPICE) ---
+        if not self.interactive:
+            self.stop = threading.Event()
+            self.frame_file: str = ""
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
 
         self.connect("close-request", self.on_close)
 
-    # ---- refresco en directo ----
+    # ================= modo GVnc (VNC interactivo) =================
+    def _make_pixel_format(self):
+        """Formato 32 bpp BGRX (little-endian): cómodo de convertir a Pixbuf."""
+        pf = GVnc.PixelFormat.new()
+        pf.bits_per_pixel = 32
+        pf.depth = 24
+        pf.true_color_flag = 1
+        pf.red_max = 255
+        pf.green_max = 255
+        pf.blue_max = 255
+        pf.red_shift = 16
+        pf.green_shift = 8
+        pf.blue_shift = 0
+        pf.byte_order = 2  # VNC_CONNECTION_ENDIAN_LITTLE
+        return pf
+
+    def _setup_gvnc(self) -> None:
+        host = self.uri.split("://", 1)[1].split("/")[0]
+        host, _, port = host.partition(":")
+        port = port or "5900"
+        conn = GVnc.Connection()
+        self.conn = conn
+        self.gvnc_buf = None
+        self.gvnc_fb = None
+        self.fb_w = 0
+        self.fb_h = 0
+        self.dirty = False
+        conn.connect("vnc-desktop-resize", self.on_gvnc_resize)
+        conn.connect("vnc-framebuffer-update", self.on_gvnc_update)
+        conn.connect("vnc-initialized", self.on_gvnc_initialized)
+        conn.connect("vnc-disconnected", lambda *a: self.status.set_text(
+            "Desconectado de la máquina."))
+        for sig in ("vnc-error", "vnc-auth-unsupported", "vnc-auth-failure"):
+            conn.connect(sig, self.on_gvnc_error)
+        conn.connect("vnc-auth-choose-type", self.on_gvnc_auth)
+        conn.set_shared(True)
+        self._alloc_fb(640, 480)  # provisional hasta vnc-desktop-resize
+        conn.open_host(host, port)
+        self.render_timer = GLib.timeout_add(200, self.render_if_dirty)
+
+    def _alloc_fb(self, w: int, h: int) -> None:
+        stride = w * 4
+        self.gvnc_buf = ctypes.create_string_buffer(stride * h)
+        pf = self._make_pixel_format()
+        self.gvnc_fb = GVnc.BaseFramebuffer.new(
+            buffer=ctypes.addressof(self.gvnc_buf),
+            width=w,
+            height=h,
+            rowstride=stride,
+            local_format=pf,
+            remote_format=pf,
+        )
+        self.conn.set_framebuffer(self.gvnc_fb)
+        self.fb_w, self.fb_h = w, h
+
+    def on_gvnc_auth(self, conn, *args) -> None:
+        """Elige la autenticación 'ninguna' si el servidor la ofrece
+        (lo normal en QEMU con VNC local sin contraseña)."""
+        tipos: list = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                tipos = list(a)
+        if 1 in tipos:  # VNC_CONNECTION_AUTH_NONE
+            conn.set_auth_type(1)
+
+    def on_gvnc_initialized(self, *args) -> None:
+        self.conn.set_pixel_format(self._make_pixel_format())
+        self._alloc_fb(self.conn.get_width() or 640, self.conn.get_height() or 480)
+        self.conn.framebuffer_update_request(
+            False, 0, 0, self.fb_w, self.fb_h
+        )
+        self.status.set_text(
+            f"Pantalla de {self.vm} — VNC interactivo "
+            "(Ctrl+S capturar, Ctrl+R grabar, Ctrl+T detener)"
+        )
+        if not self.conn.get_abs_pointer():
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] El servidor VNC no admite ratón absoluto; "
+                "los clics pueden no llegar con precisión."
+            )
+
+    def on_gvnc_resize(self, *args) -> None:
+        self._alloc_fb(self.conn.get_width() or self.fb_w,
+                       self.conn.get_height() or self.fb_h)
+        self.conn.framebuffer_update_request(
+            False, 0, 0, self.fb_w, self.fb_h
+        )
+
+    def on_gvnc_update(self, *args) -> None:
+        self.dirty = True
+        self.conn.framebuffer_update_request(
+            True, 0, 0, self.fb_w, self.fb_h
+        )
+
+    def on_gvnc_error(self, _conn, *args) -> None:
+        self.status.set_text("Error de conexión VNC.")
+
+    def render_if_dirty(self) -> bool:
+        """Pinta el framebuffer en la ventana como mucho 5 veces por segundo
+        (convertir píxeles en Python es caro y con 5 fps va sobrado)."""
+        if not self.dirty or not self.gvnc_buf:
+            return GLib.SOURCE_CONTINUE
+        self.dirty = False
+        data = self.gvnc_buf.raw
+        w, h = self.fb_w, self.fb_h
+        stride = w * 4
+        try:
+            buf = bytearray(data)
+            # BGRX (little-endian) -> RGB del Pixbuf
+            buf[0::4] = data[2::4]
+            buf[1::4] = data[1::4]
+            buf[2::4] = data[0::4]
+            pixbuf = GdkPixbuf.Pixbuf.new_from_data(
+                bytes(buf[: 3 * w * h]),
+                GdkPixbuf.Colorspace.RGB,
+                False, 8, w, h, stride,
+            )
+            self.picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+        except Exception:  # noqa: BLE001
+            self.status.set_text("Problema al mostrar la imagen.")
+        return GLib.SOURCE_CONTINUE
+
+    # ---- entrada de teclado (modo interactivo) ----
+    def on_key_pressed(self, _ctrl, keyval, _code, state) -> bool:
+        ctrl_on = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl_on and keyval in (Gdk.KEY_s, Gdk.KEY_r, Gdk.KEY_t):
+            if keyval == Gdk.KEY_s:
+                self.do_shot()
+            elif keyval == Gdk.KEY_r:
+                self.on_key_rec()
+            else:
+                self.on_key_stop()
+            return True  # nuestros atajos no llegan a la máquina
+        # Alt+F4 y demás combinaciones de ventana siguen funcionando
+        if state & Gdk.ModifierType.ALT_MASK and keyval == Gdk.KEY_F4:
+            return False
+        if self.conn and self.conn.is_open():
+            self.conn.key_event(keyval, True)
+            return True  # la tecla es para la máquina
+        return False
+
+    def on_key_released(self, _ctrl, keyval, _code, state) -> bool:
+        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (
+            Gdk.KEY_s, Gdk.KEY_r, Gdk.KEY_t
+        ):
+            return True
+        if self.conn and self.conn.is_open():
+            self.conn.key_event(keyval, False)
+            return True
+        return False
+
+    # ---- entrada de ratón (modo interactivo) ----
+    def _guest_xy(self, px: float, py: float) -> tuple[int, int] | None:
+        """Traduce coordenadas del widget a píxeles del escritorio invitado
+        (Gtk.Picture ajusta la imagen conservando el aspecto y centrada)."""
+        w = self.picture.get_width()
+        h = self.picture.get_height()
+        if w <= 0 or h <= 0 or not self.fb_w or not self.fb_h:
+            return None
+        escala = min(w / self.fb_w, h / self.fb_h)
+        dx = (w - self.fb_w * escala) / 2
+        dy = (h - self.fb_h * escala) / 2
+        gx = int((px - dx) / escala)
+        gy = int((py - dy) / escala)
+        gx = max(0, min(self.fb_w - 1, gx))
+        gy = max(0, min(self.fb_h - 1, gy))
+        return gx, gy
+
+    def on_click_pressed(self, gesture, _n, px, py) -> None:
+        pos = self._guest_xy(px, py)
+        if not pos:
+            return
+        btn = gesture.get_current_button()
+        self.btn_mask |= {1: 1, 2: 2, 3: 4}.get(btn, 0)
+        self.conn.pointer_event(self.btn_mask, *pos)
+
+    def on_click_released(self, gesture, _n, px, py) -> None:
+        pos = self._guest_xy(px, py) or (self.fb_w - 1, self.fb_h - 1)
+        btn = gesture.get_current_button()
+        self.btn_mask &= ~{1: 1, 2: 2, 3: 4}.get(btn, 0)
+        self.conn.pointer_event(self.btn_mask, *pos)
+
+    def on_motion(self, _ctrl, px, py) -> None:
+        pos = self._guest_xy(px, py)
+        if pos:
+            self.conn.pointer_event(self.btn_mask, *pos)
+
+    # ================= modo refresco (sin GVnc) =================
     def _loop(self) -> None:
         while not self.stop.wait(0.5):
             ok, _msg, _cmds, path = screenshot(self.vm, tempfile.gettempdir())
@@ -539,23 +770,32 @@ class VMViewerWindow(Gtk.Window):
             tex = Gdk.Texture.new_from_filename(path)
             self.picture.set_paintable(tex)
             self.status.set_text(
-                f"Pantalla de {self.vm} — en directo (Ctrl+S capturar, "
-                "Ctrl+R grabar, Ctrl+T detener)"
+                f"Pantalla de {self.vm} — refresco cada 0,5 s (no interactivo). "
+                "Ctrl+S capturar, Ctrl+R grabar, Ctrl+T detener."
             )
         except Exception:  # noqa: BLE001
             self.status.set_text("Esperando la pantalla de la máquina…")
         return GLib.SOURCE_REMOVE
 
     def on_close(self, *_args) -> bool:
-        self.stop.set()
-        if self.frame_file:
+        if self.interactive:
             try:
-                os.remove(self.frame_file)
-            except OSError:
+                if self.conn:
+                    self.conn.shutdown()
+                if hasattr(self, "render_timer"):
+                    GLib.source_remove(self.render_timer)
+            except Exception:  # noqa: BLE001
                 pass
+        else:
+            self.stop.set()
+            if self.frame_file:
+                try:
+                    os.remove(self.frame_file)
+                except OSError:
+                    pass
         return False  # permite el cierre normal
 
-    # ---- acciones ----
+    # ================= acciones comunes =================
     def do_shot(self) -> None:
         """Captura la pantalla actual (vale también durante la grabación)."""
         ok, msg, cmds, path = screenshot(self.vm, self.main_win.out_dir)
@@ -577,9 +817,8 @@ class VMViewerWindow(Gtk.Window):
         )
 
     def on_open_interactive(self, *_args) -> None:
-        """Abre remote-viewer para manejar la máquina de verdad."""
-        uri = vm_display_uri(self.vm)
-        if not uri:
+        """Abre remote-viewer (interacción nativa, imprescindible en SPICE)."""
+        if not self.uri:
             self.main_win.log_msg(
                 f"⚠ [{self.vm}] Sin URI de pantalla. ¿Está en ejecución?"
             )
@@ -592,14 +831,18 @@ class VMViewerWindow(Gtk.Window):
             return
         try:
             subprocess.Popen(
-                ["remote-viewer", uri], start_new_session=True,
+                ["remote-viewer", self.uri], start_new_session=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            self.main_win.log_msg(f"✔ [{self.vm}] Visor interactivo abierto: {uri}")
+            self.main_win.log_msg(
+                f"✔ [{self.vm}] Visor interactivo abierto: {self.uri}"
+            )
         except OSError as exc:  # noqa: BLE001
-            self.main_win.log_msg(f"✖ [{self.vm}] No se pudo abrir el visor: {exc}")
+            self.main_win.log_msg(
+                f"✖ [{self.vm}] No se pudo abrir el visor: {exc}"
+            )
 
-    # ---- atajos ----
+    # ---- atajos del modo refresco ----
     def on_key_shot(self, *_args) -> bool:
         self.do_shot()
         return True
@@ -615,8 +858,6 @@ class VMViewerWindow(Gtk.Window):
             self.main_win.stop_recording(self.vm)
             self.update_rec_button()
         return True
-
-
 # ----------------------------------------------------------------------------
 # Diálogo de creación de una nueva máquina virtual
 # ----------------------------------------------------------------------------
@@ -1364,7 +1605,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                         "gráficos SPICE/VNC?"
                     )
                     continue
-                win = VMViewerWindow(self.get_application(), vm, self)
+                win = VMViewerWindow(self.get_application(), vm, self, uri)
                 win.present()
                 self.log_msg(f"— [{vm}] Visor en vivo abierto ({uri}).")
             elif action == "vm_start":
