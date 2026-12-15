@@ -1263,8 +1263,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         # ---- Registro plegable ----
         self.expander = Gtk.Expander(label="Registro de operaciones")
         self.expander.set_tooltip_text(
-            "Despliega el historial de operaciones. Se abre solo "
-            "cuando hay un aviso (⚠) o un error (✖)."
+            "Historial de operaciones. Se descuelga solo en "
+            "cuanto llega información nueva."
         )
         box.append(self.expander)
 
@@ -1358,9 +1358,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         buf = self.log.get_buffer()
         end = buf.get_end_iter()
         buf.insert(end, text + "\n")
-        # abre el registro automáticamente si hay un aviso o error
-        if text.startswith("⚠") or text.startswith("✖"):
-            self.expander.set_expanded(True)
+        # el registro se descuelga solo en cuanto hay información nueva
+        self.expander.set_expanded(True)
 
     # ------------------------------------------------------------------
     def load_vms(self) -> None:
