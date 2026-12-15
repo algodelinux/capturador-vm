@@ -304,7 +304,9 @@ class VMPreviewWindow(Gtk.Window):
             ),
             action=Gtk.CallbackAction.new(self.on_shortcut_capture),
         )
-        self.add_controller(Gtk.ShortcutController(shortcut))
+        ctrl = Gtk.ShortcutController()
+        ctrl.add_shortcut(shortcut)
+        self.add_controller(ctrl)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(6)
