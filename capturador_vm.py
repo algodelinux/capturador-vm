@@ -299,7 +299,7 @@ class VMPreviewWindow(Gtk.Window):
         # Atajo de teclado: Ctrl+S para capturar el fotograma actual
         shortcut = Gtk.Shortcut(
             trigger=Gtk.KeyvalTrigger(
-                keyval=GLib.KEY_s,
+                keyval=Gdk.KEY_s,
                 modifiers=Gdk.ModifierType.CONTROL_MASK,
             ),
             action=Gtk.CallbackAction.new(self.on_shortcut_capture),
