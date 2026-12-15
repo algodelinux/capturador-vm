@@ -503,82 +503,11 @@ def vm_display_uri(vm: str) -> str | None:
 # ----------------------------------------------------------------------------
 # Visor en vivo de la pantalla de una VM (con atajos de captura y grabación)
 # ----------------------------------------------------------------------------
-class PyFramebuffer(GObject.GObject, GVnc.Framebuffer):
-    """Framebuffer VNC implementado en Python (interfaz GVnc.Framebuffer).
-
-    gvnc entrega cada bloque de píxeles actualizado a través de los
-    métodos do_*; los comemos en un bytearray BGRX de 32 bpp que luego
-    pinta el visor. Así evitamos depender de los detalles de
-    BaseFramebuffer.new(), que cambian entre versiones del binding.
-    """
-
-    def __init__(self, w: int, h: int, fmt) -> None:
-        super().__init__()
-        self.width = w
-        self.height = h
-        self.rowstride = w * 4
-        self.fmt = fmt
-        self.data = bytearray(self.rowstride * h)
-
-    # ---- interfaz GVnc.Framebuffer ----
-    def do_get_width(self) -> int:
-        return self.width
-
-    def do_get_height(self) -> int:
-        return self.height
-
-    def do_get_rowstride(self) -> int:
-        return self.rowstride
-
-    def do_get_local_format(self):
-        return self.fmt
-
-    def do_get_remote_format(self):
-        return self.fmt
-
-    def do_perfect_format_match(self) -> bool:
-        return True  # pedimos al servidor exactamente nuestro formato
-
-    def do_set_color_map(self, _map) -> None:
-        pass  # sin mapa de color: usamos true color
-
-    def do_blt(self, src, rowstride, x, y, width, height) -> None:
-        bloque = ctypes.string_at(src, rowstride * height)
-        for fila in range(height):
-            o = (y + fila) * self.rowstride + x * 4
-            ini = fila * rowstride
-            self.data[o:o + width * 4] = bloque[ini:ini + width * 4]
-
-    def do_rgb24_blt(self, src, rowstride, x, y, width, height) -> None:
-        bloque = ctypes.string_at(src, rowstride * height)
-        for fila in range(height):
-            base = fila * rowstride
-            o = (y + fila) * self.rowstride + x * 4
-            for col in range(width):
-                i = base + col * 3
-                o2 = o + col * 4
-                self.data[o2:o2 + 4] = bytes((
-                    bloque[i + 2], bloque[i + 1], bloque[i], 0xFF,
-                ))
-
-    def do_fill(self, src, x, y, width, height) -> None:
-        pixel = ctypes.string_at(src, 4)
-        for fila in range(height):
-            o = (y + fila) * self.rowstride + x * 4
-            fin = o + width * 4
-            self.data[o:fin] = pixel * width
-
-    def do_set_pixel_at(self, src, x, y) -> None:
-        o = y * self.rowstride + x * 4
-        self.data[o:o + 4] = ctypes.string_at(src, 4)
-
-    def do_copyrect(self, srcx, srcy, dstx, dsty, width, height) -> None:
-        for fila in range(height):
-            o = (dsty + fila) * self.rowstride + dstx * 4
-            i = (srcy + fila) * self.rowstride + srcx * 4
-            self.data[o:o + width * 4] = self.data[i:i + width * 4]
-
-
+# Nota sobre el framebuffer: se usa GVnc.BaseFramebuffer con un bytearray
+# como memoria (el binding exige una secuencia). gvnc escribe las
+# actualizaciones directamente en ese bytearray, que el visor lee para
+# pintar. La implementación de la interfaz GVnc.Framebuffer desde Python
+# se probó y provoca violaciones de segmento en el código nativo.
 class VMViewerWindow(Gtk.Window):
     """Visor de la pantalla de una VM.
 
@@ -718,6 +647,7 @@ class VMViewerWindow(Gtk.Window):
         conn = GVnc.Connection()
         self.conn = conn
         self.gvnc_fb = None
+        self.gvnc_buf = None
         self.fb_w = 0
         self.fb_h = 0
         self.dirty = False
@@ -765,8 +695,14 @@ class VMViewerWindow(Gtk.Window):
         return GLib.SOURCE_REMOVE
 
     def _alloc_fb(self, w: int, h: int) -> None:
+        stride = w * 4
+        # El binding exige una SECUENCIA como memoria del framebuffer:
+        # gvnc escribe las actualizaciones directamente en este bytearray.
+        self.gvnc_buf = bytearray(stride * h)
         pf = self._make_pixel_format()
-        self.gvnc_fb = PyFramebuffer(w, h, pf)
+        self.gvnc_fb = GVnc.BaseFramebuffer.new(
+            self.gvnc_buf, w, h, stride, pf, pf
+        )
         self.conn.set_framebuffer(self.gvnc_fb)
         self.fb_w, self.fb_h = w, h
 
@@ -825,12 +761,12 @@ class VMViewerWindow(Gtk.Window):
     def render_if_dirty(self) -> bool:
         """Pinta el framebuffer en la ventana como mucho 5 veces por segundo
         (convertir píxeles en Python es caro y con 5 fps va sobrado)."""
-        if not self.dirty or not self.gvnc_fb:
+        if not self.dirty or not getattr(self, "gvnc_buf", None):
             return GLib.SOURCE_CONTINUE
         self.dirty = False
-        data = bytes(self.gvnc_fb.data)
+        data = bytes(self.gvnc_buf)
         w, h = self.fb_w, self.fb_h
-        stride = self.gvnc_fb.rowstride
+        stride = self.fb_w * 4
         try:
             buf = bytearray(data)
             # BGRX (little-endian) -> RGB del Pixbuf
