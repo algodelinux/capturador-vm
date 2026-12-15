@@ -38,6 +38,8 @@ import os
 import re
 import shlex
 import signal
+import socket
+import struct
 import shutil
 import subprocess
 import sys
@@ -72,17 +74,10 @@ try:
 except (ValueError, ImportError):  # pragma: no cover
     Graphene = None
 
-# GVnc: cliente del protocolo VNC puro (sin widgets de GTK 3), del paquete
-# gir1.2-gvnc-1.0. Permite un visor interactivo dentro de la app: los
-# widgets SPICE/VNC de GTK 3 (SpiceClientGtk, GtkVnc) no pueden cargarse
-# en un proceso GTK 4.
-try:
-    gi.require_version("GVnc", "1.0")
-    from gi.repository import GVnc  # type: ignore
-
-    HAVE_GVNC = True
-except (ValueError, ImportError):
-    HAVE_GVNC = False
+# El visor interactivo habla el protocolo VNC (RFB) directamente con la
+# clase VncClient, en Python puro: los widgets VNC de GTK 3 (GtkVnc) no
+# pueden cargarse en un proceso GTK 4 y el binding GVnc resultó
+# inutilizable para el framebuffer.
 
 # Nota: las máquinas con gráficos SPICE se pueden reconfigurar a VNC
 # local (127.0.0.1) con vm_switch_to_vnc() para controlarlas desde el
@@ -510,103 +505,149 @@ def vm_display_uri(vm: str) -> str | None:
 # ----------------------------------------------------------------------------
 # Visor en vivo de la pantalla de una VM (con atajos de captura y grabación)
 # ----------------------------------------------------------------------------
-# Nota sobre el framebuffer: se usa GVnc.BaseFramebuffer con un bytearray
-# como memoria (el binding exige una secuencia). gvnc escribe las
-# actualizaciones directamente en ese bytearray, que el visor lee para
-# pintar. La implementación de la interfaz GVnc.Framebuffer desde Python
-# se probó y provoca violaciones de segmento en el código nativo.
-class PyFramebuffer(GObject.GObject, GVnc.Framebuffer):
-    """Framebuffer VNC implementado en Python (interfaz GVnc.Framebuffer).
+# Nota: el visor interactivo habla el protocolo RFB con la clase
+# VncClient, en Python puro. Se probó antes el binding GVnc y resultó
+# inutilizable: el framebuffer exige marshaling de punteros que casca
+# (segmentation faults) o copia memorias que luego nadie actualiza.
+class VncClient:
+    """Cliente VNC mínimo en Python puro (protocolo RFB 3.8).
 
-    gvnc entrega cada bloque de píxeles actualizado a través de los
-    métodos do_*; los comemos en un bytearray BGRX de 32 bpp que luego
-    pinta el visor. El BaseFramebuffer nativo no sirve desde Python: el
-    binding copia la secuencia de memoria que se le pasa y gvnc queda
-    escribiendo en una copia (pantalla negra) y en memoria liberada
-    (violación de segmento).
+    Los bindings de GVnc resultaron inutilizables para implementar el
+    framebuffer desde Python (marshaling de punteros), así que se habla
+    el protocolo directamente: autenticación 'ninguna' (la de los VNC
+    locales de QEMU), formato BGRX 32 bpp little-endian y codificación
+    Raw. El teclado usa keysyms: el keyval de GDK vale tal cual.
     """
 
-    def __init__(self, w: int, h: int, fmt) -> None:
-        super().__init__()
-        self.width = w
-        self.height = h
-        self.rowstride = w * 4
-        self.fmt = fmt
-        self.data = bytearray(self.rowstride * h)
+    def __init__(self, host: str, port: str, on_init, on_rect, on_error) -> None:
+        self.host, self.port = host, port
+        self.on_init = on_init      # on_init(ancho, alto)
+        self.on_rect = on_rect      # on_rect(x, y, ancho, alto, bytes BGRX)
+        self.on_error = on_error    # on_error(mensaje)
+        self.sock = None
+        self._open = False
+        self._lock = threading.Lock()
+        self.w = 0
+        self.h = 0
 
-    # ---- interfaz GVnc.Framebuffer ----
-    def do_get_buffer(self) -> int:
-        """Puntero a la memoria de píxeles. gvnc lo usa para copias
-        rápidas; sin este método la tabla de la interfaz queda con un
-        hueco y la primera actualización revienta (segfault)."""
-        return ctypes.addressof(ctypes.c_char.from_buffer(self.data))
+    # ---------- API pública (misma cara que usan teclado y ratón) ----------
+    def is_open(self) -> bool:
+        return self._open
 
-    def do_get_width(self) -> int:
-        return self.width
+    def key_event(self, down, key, _scancode=None) -> None:
+        self._send(struct.pack(">BBxxI", 4, 1 if down else 0, key))
 
-    def do_get_height(self) -> int:
-        return self.height
+    def pointer_event(self, mask: int, x: int, y: int) -> None:
+        self._send(struct.pack(">BBHH", 5, mask & 0xFF,
+                               max(0, x) & 0xFFFF, max(0, y) & 0xFFFF))
 
-    def do_get_rowstride(self) -> int:
-        return self.rowstride
+    def stop(self) -> None:
+        with self._lock:
+            self._open = False
+            try:
+                if self.sock:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
-    def do_get_local_format(self):
-        return self.fmt
+    def _send(self, data: bytes) -> None:
+        with self._lock:
+            if not self._open:
+                return
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self._open = False
+                self.on_error("se perdió la conexión con la máquina")
 
-    def do_get_remote_format(self):
-        return self.fmt
+    def _recv(self, n: int) -> bytes:
+        data = b""
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("el servidor cerró la conexión")
+            data += chunk
+        return data
 
-    def do_perfect_format_match(self) -> bool:
-        return True  # pedimos al servidor exactamente nuestro formato
+    # ---------- hilo del protocolo ----------
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:  # noqa: BLE001
+            self._open = False
+            self.on_error(str(exc))
 
-    def do_set_color_map(self, _map) -> None:
-        pass  # sin mapa de color: usamos true color
-
-    def do_blt(self, src, rowstride, x, y, width, height) -> None:
-        bloque = ctypes.string_at(src, rowstride * height)
-        for fila in range(height):
-            o = (y + fila) * self.rowstride + x * 4
-            ini = fila * rowstride
-            self.data[o:o + width * 4] = bloque[ini:ini + width * 4]
-
-    def do_rgb24_blt(self, src, rowstride, x, y, width, height) -> None:
-        bloque = ctypes.string_at(src, rowstride * height)
-        for fila in range(height):
-            base = fila * rowstride
-            o = (y + fila) * self.rowstride + x * 4
-            for col in range(width):
-                i = base + col * 3
-                o2 = o + col * 4
-                self.data[o2:o2 + 4] = bytes((
-                    bloque[i + 2], bloque[i + 1], bloque[i], 0xFF,
-                ))
-
-    def do_fill(self, src, x, y, width, height) -> None:
-        pixel = ctypes.string_at(src, 4)
-        for fila in range(height):
-            o = (y + fila) * self.rowstride + x * 4
-            fin = o + width * 4
-            self.data[o:fin] = pixel * width
-
-    def do_set_pixel_at(self, src, x, y) -> None:
-        o = y * self.rowstride + x * 4
-        self.data[o:o + 4] = ctypes.string_at(src, 4)
-
-    def do_copyrect(self, srcx, srcy, dstx, dsty, width, height) -> None:
-        for fila in range(height):
-            o = (dsty + fila) * self.rowstride + dstx * 4
-            i = (srcy + fila) * self.rowstride + srcx * 4
-            self.data[o:o + width * 4] = self.data[i:i + width * 4]
+    def _run(self) -> None:
+        self.sock = socket.create_connection((self.host, int(self.port)), 5)
+        self._recv(12)                       # versión RFB del servidor
+        self.sock.sendall(b"RFB 003.008\n")   # la nuestra
+        n = self._recv(1)[0]                  # tipos de seguridad ofrecidos
+        tipos = self._recv(n) if n else b""
+        if 1 not in tipos:                    # 1 = sin autenticación
+            raise ConnectionError(
+                "el servidor VNC exige autenticación; el visor solo "
+                "soporta VNC sin contraseña"
+            )
+        self.sock.sendall(b"\x01")            # elegimos 'ninguna'
+        res = struct.unpack(">I", self._recv(4))[0]
+        if res != 0:
+            raise ConnectionError("autenticación rechazada")
+        self.w, self.h = struct.unpack(">HH", self._recv(4))
+        self._recv(16)                        # formato del servidor
+        nlen = struct.unpack(">I", self._recv(4))[0]
+        if nlen:
+            self._recv(nlen)                  # nombre del escritorio
+        # formato BGRX 32 bpp little-endian (el que ya pinta el visor)
+        self.sock.sendall(struct.pack(
+            ">B3xBBBBHHHBBB3x", 0,
+            32, 24, 0, 1, 255, 255, 255, 16, 8, 0,
+        ))
+        self.sock.sendall(struct.pack(">BxHl", 2, 1, 0))  # solo cod. Raw
+        self._open = True
+        self.on_init(self.w, self.h)
+        self._send(struct.pack(">BBHHHH", 3, 0, 0, 0, self.w, self.h))
+        while True:
+            tipo = self._recv(1)[0]
+            if tipo == 0:      # FramebufferUpdate
+                self._recv(1)  # padding
+                nrect = struct.unpack(">H", self._recv(2))[0]
+                for _ in range(nrect):
+                    x, y, rw, rh = struct.unpack(">HHHH", self._recv(8))
+                    enc = struct.unpack(">i", self._recv(4))[0]
+                    if enc == 0:            # Raw: píxeles BGRX
+                        self.on_rect(x, y, rw, rh, self._recv(rw * rh * 4))
+                    elif enc == -223:       # nueva resolución del escritorio
+                        self.w, self.h = rw, rh
+                        self.on_init(rw, rh)
+                    else:
+                        raise ConnectionError(
+                            f"codificación no soportada: {enc}"
+                        )
+                self._send(struct.pack(">BBHHHH", 3, 1, 0, 0,
+                                       self.w, self.h))
+            elif tipo == 1:  # SetColourMapEntries: se ignora
+                self._recv(1)
+                _first, ncol = struct.unpack(">HH", self._recv(4))
+                self._recv(ncol * 6)
+            elif tipo == 2:  # Bell: se ignora
+                pass
+            elif tipo == 3:  # ServerCutText: se ignora
+                self._recv(3)
+                n = struct.unpack(">I", self._recv(4))[0]
+                if n:
+                    self._recv(n)
+            else:
+                raise ConnectionError(f"mensaje desconocido: {tipo}")
 
 
 class VMViewerWindow(Gtk.Window):
     """Visor de la pantalla de una VM.
 
-    Con GVnc (paquete gir1.2-gvnc-1.0) y gráficos VNC es interactivo:
-    teclado y ratón llegan a la máquina. Con SPICE, el botón
-    "Convertir a VNC" reconfigura la máquina para que también sea
-    controlable desde esta ventana (aplica al reiniciarla). Sin GVnc
-    se degrada a refresco periódico de la imagen (no interactivo).
+    Con gráficos VNC es interactivo: teclado y ratón llegan a la
+    máquina (protocolo RFB hablado directamente, sin GVnc). Con SPICE,
+    el botón "Convertir a VNC" reconfigura la máquina para que también
+    sea controlable desde esta ventana (aplica al reiniciarla); hasta
+    entonces se degrada a refresco periódico de la imagen.
 
     Atajos en esta ventana (siempre, también en modo interactivo):
       Ctrl+S: captura de pantalla (también durante una grabación)
@@ -622,8 +663,8 @@ class VMViewerWindow(Gtk.Window):
         self.main_win = main_win
         self.uri = uri or ""
         self.conn = None
-        # interactivo solo es posible con GVnc + gráficos VNC
-        self.interactive = bool(HAVE_GVNC and self.uri.startswith("vnc://"))
+        # interactivo es posible con gráficos VNC (protocolo RFB propio)
+        self.interactive = self.uri.startswith("vnc://")
 
         header = Gtk.HeaderBar()
         if not self.interactive and not self.uri.startswith("vnc://"):
@@ -664,12 +705,12 @@ class VMViewerWindow(Gtk.Window):
         # --- conexión VNC interactiva (si es posible) ---
         if self.interactive:
             try:
-                self._setup_gvnc()
+                self._start_vnc()
             except Exception as exc:  # noqa: BLE001
                 self.interactive = False
                 self.main_win.log_msg(
                     f"⚠ [{vm}] Visor interactivo no disponible ({exc}); "
-                    "se usa el modo refresco. ¿Está instalado gir1.2-gvnc-1.0?"
+                    "se usa el modo refresco."
                 )
 
         # --- teclado: en interactivo lo lleva la VM salvo nuestros atajos;
@@ -708,7 +749,7 @@ class VMViewerWindow(Gtk.Window):
             motion.connect("motion", self.on_motion)
             self.picture.add_controller(motion)
 
-        # --- modo refresco (sin GVnc o SPICE) ---
+        # --- modo refresco (VNC no disponible o SPICE) ---
         if not self.interactive:
             self.stop = threading.Event()
             self.frame_file: str = ""
@@ -717,140 +758,68 @@ class VMViewerWindow(Gtk.Window):
 
         self.connect("close-request", self.on_close)
 
-    # ================= modo GVnc (VNC interactivo) =================
-    def _make_pixel_format(self):
-        """Formato 32 bpp BGRX (little-endian): cómodo de convertir a Pixbuf."""
-        pf = GVnc.PixelFormat.new()
-        pf.bits_per_pixel = 32
-        pf.depth = 24
-        pf.true_color_flag = 1
-        pf.red_max = 255
-        pf.green_max = 255
-        pf.blue_max = 255
-        pf.red_shift = 16
-        pf.green_shift = 8
-        pf.blue_shift = 0
-        pf.byte_order = 2  # VNC_CONNECTION_ENDIAN_LITTLE
-        return pf
-
-    def _setup_gvnc(self) -> None:
+    # ================= modo VNC interactivo (cliente RFB propio) =========
+    def _start_vnc(self) -> None:
         host, port = vnc_host_port(self.uri)
-        conn = GVnc.Connection()
-        self.conn = conn
-        self.gvnc_fb = None
-        self.fb_w = 0
-        self.fb_h = 0
+        self.fb_w = self.fb_h = 0
         self.dirty = False
-        conn.connect("vnc-desktop-resize", self.on_gvnc_resize)
-        conn.connect("vnc-framebuffer-update", self.on_gvnc_update)
-        conn.connect("vnc-initialized", self.on_gvnc_initialized)
-        conn.connect("vnc-disconnected", lambda *a: self.status.set_text(
-            "Desconectado de la máquina."))
-        for sig in ("vnc-error", "vnc-auth-unsupported", "vnc-auth-failure"):
-            conn.connect(sig, self.on_gvnc_error)
-        conn.connect("vnc-auth-choose-type", self.on_gvnc_auth)
-        # Diagnóstico del saludo VNC: cada etapa queda en el registro.
-        # Importante: con la API de bajo nivel, tras conectar el TCP hay
-        # que lanzar el saludo RFB con initialize() (el widget de gtk-vnc
-        # lo hace internamente; aquí no lo hay).
-        def on_connected(*_a):
-            self.status.set_text("Conectado; negociando el protocolo…")
-            self.main_win.log_msg(f"— [{self.vm}] VNC: TCP conectado")
-
-        conn.connect("vnc-connected", on_connected)
-        conn.connect("vnc-desktop-rename", lambda *a: (
-            self.main_win.log_msg(f"— [{self.vm}] VNC: escritorio identificado")))
-        conn.connect("vnc-pixel-format-changed", lambda *a: (
-            self.main_win.log_msg(f"— [{self.vm}] VNC: formato de píxel negociado")))
-        conn.connect("vnc-auth-credential", lambda *a: (
-            self.main_win.log_msg(f"⚠ [{self.vm}] VNC: pide credenciales: {a}")))
-        conn.set_shared(True)
-        self._alloc_fb(640, 480)  # provisional hasta vnc-desktop-resize
-        conn.open_host(host, port)
+        self.conn = VncClient(
+            host, port,
+            on_init=self.on_vnc_init,
+            on_rect=self.on_vnc_rect,
+            on_error=self.on_vnc_error,
+        )
+        threading.Thread(
+            target=self.conn.run, daemon=True, name=f"vnc-{self.vm}"
+        ).start()
         self.render_timer = GLib.timeout_add(200, self.render_if_dirty)
-        # Aviso si el saludo no completa en 10 s
-        self._init_watchdog = GLib.timeout_add_seconds(10, self.on_gvnc_stalled)
-
-    def on_gvnc_stalled(self) -> bool:
-        if not getattr(self, "gvnc_ready", False):
-            self.status.set_text(
-                "La conexión no completa el saludo. Mira el registro de "
-                "operaciones y el terminal para el diagnóstico."
-            )
-            self.main_win.log_msg(
-                f"⚠ [{self.vm}] VNC: el saludo no completa en 10 s. "
-                "Conecta a mano para comparar: "
-                f"vncviewer {vnc_host_port(self.uri)[0]}:{vnc_host_port(self.uri)[1]}"
-            )
-        return GLib.SOURCE_REMOVE
 
     def _alloc_fb(self, w: int, h: int) -> None:
-        pf = self._make_pixel_format()
-        self.gvnc_fb = PyFramebuffer(w, h, pf)
-        self.conn.set_framebuffer(self.gvnc_fb)
+        self.vnc_buf = bytearray(w * 4 * h)
         self.fb_w, self.fb_h = w, h
 
-    def on_gvnc_auth(self, conn, *args) -> None:
-        """El servidor VNC ofrece varios tipos de autenticación y hay que
-        elegir uno. El binding entrega la lista como GValueArray, que
-        manipular desde Python provocaba una violación de segmento:
-        no se lee; se responde directamente con 'ninguna' (1), la que
-        ofrece QEMU con VNC local sin contraseña. Si el servidor no la
-        ofreciera, gvnc dispararía vnc-auth-unsupported/failure, que
-        quedan registrados en on_gvnc_error()."""
-        self.main_win.log_msg(f"— [{self.vm}] VNC: eligiendo auth 'ninguna'")
-        conn.set_auth_type(1)
+    def on_vnc_init(self, w: int, h: int) -> None:
+        """Servidor listo con resolución w×h (hilo VNC: solo buffers)."""
+        self._alloc_fb(w, h)
 
-    def on_gvnc_initialized(self, *args) -> None:
-        self.gvnc_ready = True
-        if hasattr(self, "_init_watchdog"):
-            GLib.source_remove(self._init_watchdog)
-        self.conn.set_pixel_format(self._make_pixel_format())
-        self._alloc_fb(self.conn.get_width() or 640, self.conn.get_height() or 480)
-        self.conn.framebuffer_update_request(
-            False, 0, 0, self.fb_w, self.fb_h
-        )
-        self.status.set_text(
-            f"Pantalla de {self.vm} — VNC interactivo "
-            "(Ctrl+S capturar, Ctrl+R grabar, Ctrl+T detener)"
-        )
-        if not self.conn.get_abs_pointer():
+        def ui() -> int:
+            self.status.set_text(
+                f"Pantalla de {self.vm} — VNC interactivo "
+                "(Ctrl+S capturar, Ctrl+R grabar, Ctrl+T detener)"
+            )
             self.main_win.log_msg(
-                f"⚠ [{self.vm}] El servidor VNC no admite ratón absoluto; "
-                "los clics pueden no llegar con precisión."
+                f"✔ [{self.vm}] Visor interactivo conectado ({w}×{h})"
             )
+            return GLib.SOURCE_REMOVE
 
-    def on_gvnc_resize(self, *args) -> None:
-        # Puede llegar durante el saludo inicial: redimensionar el
-        # framebuffer sí, pero pedir actualizaciones solo si ya está
-        # inicializada la conexión (antes sería una violación del
-        # protocolo y el servidor cortaría).
-        self._alloc_fb(self.conn.get_width() or self.fb_w,
-                       self.conn.get_height() or self.fb_h)
-        if getattr(self, "gvnc_ready", False):
-            self.conn.framebuffer_update_request(
-                False, 0, 0, self.fb_w, self.fb_h
-            )
+        GLib.idle_add(ui)
 
-    def on_gvnc_update(self, *args) -> None:
+    def on_vnc_rect(self, x: int, y: int, w: int, h: int, data: bytes) -> None:
+        """Bloque de píxeles BGRX recibido (hilo VNC: solo buffers)."""
+        stride = self.fb_w * 4
+        for fila in range(h):
+            o = (y + fila) * stride + x * 4
+            ini = fila * w * 4
+            self.vnc_buf[o:o + w * 4] = data[ini:ini + w * 4]
         self.dirty = True
-        self.conn.framebuffer_update_request(
-            True, 0, 0, self.fb_w, self.fb_h
-        )
 
-    def on_gvnc_error(self, _conn, *args) -> None:
-        self.status.set_text("Error de conexión VNC.")
-        self.main_win.log_msg(f"⚠ [{self.vm}] VNC: {args}")
+    def on_vnc_error(self, msg: str) -> None:
+        def ui() -> int:
+            self.status.set_text("Desconectado de la máquina.")
+            self.main_win.log_msg(f"⚠ [{self.vm}] VNC: {msg}")
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(ui)
 
     def render_if_dirty(self) -> bool:
         """Pinta el framebuffer en la ventana como mucho 5 veces por segundo
         (convertir píxeles en Python es caro y con 5 fps va sobrado)."""
-        if not self.dirty or not getattr(self, "gvnc_fb", None):
+        if not self.dirty or not getattr(self, "vnc_buf", None):
             return GLib.SOURCE_CONTINUE
         self.dirty = False
-        data = bytes(self.gvnc_fb.data)
+        data = bytes(self.vnc_buf)
         w, h = self.fb_w, self.fb_h
-        stride = self.gvnc_fb.rowstride
+        stride = self.fb_w * 4
         try:
             buf = bytearray(data)
             # BGRX (little-endian) -> RGB del Pixbuf
@@ -938,7 +907,7 @@ class VMViewerWindow(Gtk.Window):
         if pos:
             self.conn.pointer_event(self.btn_mask, *pos)
 
-    # ================= modo refresco (sin GVnc) =================
+    # ================= modo refresco =================
     def _loop(self) -> None:
         while not self.stop.wait(0.5):
             ok, _msg, _cmds, path = screenshot(self.vm, tempfile.gettempdir())
@@ -967,7 +936,7 @@ class VMViewerWindow(Gtk.Window):
         if self.interactive:
             try:
                 if self.conn:
-                    self.conn.shutdown()
+                    self.conn.stop()
                 if hasattr(self, "render_timer"):
                     GLib.source_remove(self.render_timer)
             except Exception:  # noqa: BLE001
