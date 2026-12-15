@@ -535,6 +535,12 @@ class PyFramebuffer(GObject.GObject, GVnc.Framebuffer):
         self.data = bytearray(self.rowstride * h)
 
     # ---- interfaz GVnc.Framebuffer ----
+    def do_get_buffer(self) -> int:
+        """Puntero a la memoria de píxeles. gvnc lo usa para copias
+        rápidas; sin este método la tabla de la interfaz queda con un
+        hueco y la primera actualización revienta (segfault)."""
+        return ctypes.addressof(ctypes.c_char.from_buffer(self.data))
+
     def do_get_width(self) -> int:
         return self.width
 
