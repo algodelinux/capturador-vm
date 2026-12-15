@@ -70,6 +70,32 @@ except (ValueError, ImportError):
 
 JOB_ID = "capturador-vm"
 
+# Colores de los botones de acción (paleta de GNOME). Cada botón lleva
+# una clase CSS cbtn-<nombre> que pinta su fondo; el texto y el icono
+# heredan el color blanco definido en button.cbtn.
+APP_CSS = """
+button.cbtn {
+    color: #ffffff;
+    font-weight: bold;
+}
+button.cbtn-start    { background-color: #26a269; }
+button.cbtn-shutdown { background-color: #e66100; }
+button.cbtn-force    { background-color: #e01b24; }
+button.cbtn-view     { background-color: #3584e4; }
+button.cbtn-shot     { background-color: #813d9c; }
+button.cbtn-rec      { background-color: #e01b24; }
+button.cbtn-stop     { background-color: #77767b; }
+button.cbtn-cmd      { background-color: #9a9996; }
+button.cbtn-start:hover    { background-color: #1f7a4d; }
+button.cbtn-shutdown:hover { background-color: #b04a00; }
+button.cbtn-force:hover    { background-color: #a0131a; }
+button.cbtn-view:hover     { background-color: #1c71d8; }
+button.cbtn-shot:hover     { background-color: #613283; }
+button.cbtn-rec:hover      { background-color: #a0131a; }
+button.cbtn-stop:hover     { background-color: #5e5c64; }
+button.cbtn-cmd:hover      { background-color: #77767b; }
+"""
+
 
 # ----------------------------------------------------------------------------
 # Utilidades de sistema
@@ -494,29 +520,26 @@ class NewVMDialog(Gtk.Dialog):
 # ----------------------------------------------------------------------------
 # Interfaz gráfica
 # ----------------------------------------------------------------------------
-def make_vbutton(
-    icon: str, label: str, tooltip: str, cb, color: str | None = None
-) -> Gtk.Button:
+def make_vbutton(icon: str, label: str, tooltip: str, cb, css_class: str | None = None) -> Gtk.Button:
     """Botón grande y claro: icono encima y texto debajo (estilo GNOME).
 
-    Si se pasa `color` (hex, p. ej. "#2ec27e"), el icono se pinta con ese
-    color. El selector de variación U+FE0E fuerza la presentación de texto
-    del glifo para que el color de primer plano se aplique de verdad
-    (si no, los emojis se renderizan con su color propio e ignoran el span).
+    Si se pasa `css_class` (p. ej. "cbtn-start"), el fondo del botón se
+    pinta con el color definido en APP_CSS y el texto hereda el blanco.
+    El selector de variación U+FE0E fuerza la presentación de texto del
+    glifo, necesaria para que el color heredado se aplique de verdad.
     """
     btn = Gtk.Button()
     btn.set_tooltip_text(tooltip)
     btn.connect("clicked", cb)
+    if css_class:
+        btn.get_style_context().add_class(css_class)
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     vbox.set_margin_top(8)
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
     icon_lbl = Gtk.Label()
-    if color:
-        icon_lbl.set_markup(f'<span foreground="{color}">{icon}\uFE0E</span>')
-    else:
-        icon_lbl.set_text(icon)
+    icon_lbl.set_markup(icon + "\uFE0E")
     icon_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(icon_lbl)
     text_lbl = Gtk.Label(label=label)
@@ -558,6 +581,15 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         header.pack_end(btn_new)
 
         # ===================== Cuerpo =====================
+        # CSS de la aplicación: colores de fondo de los botones de acción
+        provider = Gtk.CssProvider()
+        provider.load_from_data(APP_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(10)
         box.set_margin_bottom(10)
@@ -629,45 +661,43 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         # Grupo 1: gestión de máquinas
         self.btn_start = make_vbutton(
             "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
-            lambda *_: self.on_action("vm_start"), color="#26a269")
-        self.btn_start.get_style_context().add_class("suggested-action")
+            lambda *_: self.on_action("vm_start"), css_class="cbtn-start")
         actions.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
             "⏻", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
-            lambda *_: self.on_action("vm_shutdown"), color="#e66100")
+            lambda *_: self.on_action("vm_shutdown"), css_class="cbtn-shutdown")
         actions.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
             "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
-            lambda *_: self.on_action("vm_force"), color="#e01b24")
-        self.btn_force.get_style_context().add_class("destructive-action")
+            lambda *_: self.on_action("vm_force"), css_class="cbtn-force")
         actions.append(self.btn_force)
 
         # Grupo 2: captura y grabación
         self.btn_view = make_vbutton(
             "👁", "Ver pantalla", "Ver la pantalla de la máquina en directo",
-            lambda *_: self.on_action("preview"), color="#3584e4")
+            lambda *_: self.on_action("preview"), css_class="cbtn-view")
         actions.append(self.btn_view)
 
         self.btn_shot = make_vbutton(
             "📸", "Capturar", "Guardar una captura PNG de las seleccionadas",
-            lambda *_: self.on_action("shot"), color="#813d9c")
+            lambda *_: self.on_action("shot"), css_class="cbtn-shot")
         actions.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
             "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
-            lambda *_: self.on_action("rec_start"), color="#e01b24")
+            lambda *_: self.on_action("rec_start"), css_class="cbtn-rec")
         actions.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
             "⏹", "Detener", "Detener las grabaciones en curso",
-            lambda *_: self.on_action("rec_stop"), color="#9a9996")
+            lambda *_: self.on_action("rec_stop"), css_class="cbtn-stop")
         actions.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
             "📋", "Comandos", "Mostrar los comandos virsh equivalentes",
-            lambda *_: self.on_action("dry_run"), color="#77767b")
+            lambda *_: self.on_action("dry_run"), css_class="cbtn-cmd")
         actions.append(self.btn_copy)
 
         # ---- Registro plegable ----
