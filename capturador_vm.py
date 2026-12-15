@@ -48,6 +48,13 @@ from datetime import datetime
 
 import gi
 
+# Renderizador de GTK 4 en modo software: con el controlador NVIDIA
+# legacy (serie 470) el renderizador GL revienta al subir texturas
+# (el visor pinta 5 imágenes por segundo). "cairo" es más lento pero
+# estable; quien tenga gráfica moderna puede exportar
+# GSK_RENDERER=gl antes de arrancar la app para recuperar la vía GL.
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
 gi.require_version("Gtk", "4.0")
 try:
     gi.require_version("Adw", "1")
@@ -849,7 +856,12 @@ class VMViewerWindow(Gtk.Window):
                 GdkPixbuf.Colorspace.RGB,
                 False, 8, w, h, stride,
             )
-            self.picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            # Sujeta la textura y su pixbuf hasta la siguiente: evita que
+            # el renderizador libere memoria que aún está usando.
+            self._last_pixbuf = pixbuf
+            self.picture.set_paintable(
+                Gdk.Texture.new_for_pixbuf(self._last_pixbuf)
+            )
         except Exception:  # noqa: BLE001
             self.status.set_text("Problema al mostrar la imagen.")
         return GLib.SOURCE_CONTINUE
