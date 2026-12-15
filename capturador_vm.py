@@ -786,6 +786,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         state_lbl = Gtk.Label()
         state_lbl.set_markup(f'<span foreground="{color}">● {state}</span>')
+        row.state_lbl = state_lbl
         hbox.append(state_lbl)
         return row
 
@@ -853,6 +854,28 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
                 "Las capturas de pantalla sí funcionan."
             )
+
+    # ------------------------------------------------------------------
+    def refresh_states(self) -> None:
+        """Actualiza el estado mostrado de cada máquina, sin recargar la
+        lista (conserva la selección y los indicadores de grabación)."""
+        for vm in self.all_vms:
+            _c, state = run_cmd(["virsh", "domstate", vm["name"]])
+            if not state:
+                continue
+            vm["state"] = state
+            row = self.vm_rows.get(vm["name"])
+            if row is None:
+                continue
+            row.set_tooltip_text(f"{vm['name']} — {state}")
+            color = state_color(state)
+            esc = GLib.markup_escape_text(state)
+            row.state_lbl.set_markup(f'<span foreground="{color}">● {esc}</span>')
+
+    def _delayed_refresh_states(self) -> bool:
+        """Refresco único retardado: el apagado ACPI tarda unos segundos."""
+        self.refresh_states()
+        return GLib.SOURCE_REMOVE
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
@@ -980,6 +1003,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             elif action == "vm_start":
                 ok, msg, cmd = vm_start(vm)
                 self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
+                if ok:
+                    # Arranque: el estado pasa a "en ejecución" enseguida,
+                    # pero se confirma con un refresco retardado también.
+                    self.refresh_states()
+                    GLib.timeout_add_seconds(3, self._delayed_refresh_states)
             elif action in ("vm_shutdown", "vm_force"):
                 if vm in self.recordings:
                     self.log_msg(
@@ -989,6 +1017,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                     continue
                 ok, msg, cmd = vm_shutdown(vm, force=(action == "vm_force"))
                 self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
+                if ok:
+                    # El apagado ACPI (limpio) tarda unos segundos: se
+                    # refresca el estado ahora y otra vez pasados 6 s.
+                    self.refresh_states()
+                    GLib.timeout_add_seconds(6, self._delayed_refresh_states)
             elif action == "dry_run":
                 self.log_msg(f"— Comandos equivalentes para '{vm}':")
                 self.log_msg(
