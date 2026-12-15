@@ -440,6 +440,184 @@ def vm_display_uri(vm: str) -> str | None:
 
 
 # ----------------------------------------------------------------------------
+# Visor en vivo de la pantalla de una VM (con atajos de captura y grabación)
+# ----------------------------------------------------------------------------
+class VMViewerWindow(Gtk.Window):
+    """Muestra la pantalla de una VM actualizándose en directo.
+
+    No es interactivo (GTK 4 no puede incrustar los widgets VNC/SPICE,
+    que son GTK 3): para usar la máquina con teclado y ratón, el botón
+    "Interactuar" abre remote-viewer.
+
+    Atajos en esta ventana:
+      Ctrl+S: captura de pantalla (también durante una grabación)
+      Ctrl+R: iniciar grabación
+      Ctrl+T: detener grabación
+    """
+
+    def __init__(self, app: Gtk.Application, vm: str, main_win) -> None:
+        super().__init__(application=app)
+        self.set_title(f"Pantalla de {vm} (en vivo)")
+        self.set_default_size(880, 620)
+        self.vm = vm
+        self.main_win = main_win
+
+        header = Gtk.HeaderBar()
+        btn_open = Gtk.Button(label="🖥 Interactuar")
+        btn_open.set_tooltip_text(
+            "Abrir remote-viewer para manejar la máquina con teclado y ratón"
+        )
+        btn_open.connect("clicked", self.on_open_interactive)
+        header.pack_start(btn_open)
+
+        self.btn_rec = Gtk.Button(label="⏺ Grabar (Ctrl+R)")
+        self.btn_rec.set_tooltip_text("Iniciar o detener la grabación")
+        self.btn_rec.connect("clicked", lambda *_: self.toggle_recording())
+        header.pack_end(self.btn_rec)
+
+        btn_shot = Gtk.Button(label="📸 Capturar (Ctrl+S)")
+        btn_shot.set_tooltip_text("Guardar un PNG de la pantalla actual")
+        btn_shot.connect("clicked", lambda *_: self.do_shot())
+        header.pack_end(btn_shot)
+        self.set_titlebar(header)
+
+        # Atajos de teclado de la ventana
+        ctrl = Gtk.ShortcutController()
+        for key, cb in (
+            (Gdk.KEY_s, self.on_key_shot),
+            (Gdk.KEY_r, self.on_key_rec),
+            (Gdk.KEY_t, self.on_key_stop),
+        ):
+            sc = Gtk.Shortcut(
+                trigger=Gtk.KeyvalTrigger(
+                    keyval=key,
+                    modifiers=Gdk.ModifierType.CONTROL_MASK,
+                ),
+                action=Gtk.CallbackAction.new(cb),
+            )
+            ctrl.add_shortcut(sc)
+        self.add_controller(ctrl)
+
+        self.picture = Gtk.Picture()
+        self.picture.set_hexpand(True)
+        self.picture.set_vexpand(True)
+        self.picture.set_size_request(320, 200)
+        self.status = Gtk.Label(label="Conectando con la máquina…")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        box.append(self.picture)
+        box.append(self.status)
+        self.set_child(box)
+
+        # Refresco en segundo plano: la captura bloquea, no puede ir
+        # en el hilo de la interfaz. 2 fotogramas por segundo.
+        self.stop = threading.Event()
+        self.frame_file: str = ""
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+        self.connect("close-request", self.on_close)
+
+    # ---- refresco en directo ----
+    def _loop(self) -> None:
+        while not self.stop.wait(0.5):
+            ok, _msg, _cmds, path = screenshot(self.vm, tempfile.gettempdir())
+            if ok and path:
+                GLib.idle_add(self._show_frame, path)
+
+    def _show_frame(self, path: str) -> bool:
+        if self.frame_file and self.frame_file != path:
+            try:
+                os.remove(self.frame_file)
+            except OSError:
+                pass
+        self.frame_file = path
+        try:
+            tex = Gdk.Texture.new_from_filename(path)
+            self.picture.set_paintable(tex)
+            self.status.set_text(
+                f"Pantalla de {self.vm} — en directo (Ctrl+S capturar, "
+                "Ctrl+R grabar, Ctrl+T detener)"
+            )
+        except Exception:  # noqa: BLE001
+            self.status.set_text("Esperando la pantalla de la máquina…")
+        return GLib.SOURCE_REMOVE
+
+    def on_close(self, *_args) -> bool:
+        self.stop.set()
+        if self.frame_file:
+            try:
+                os.remove(self.frame_file)
+            except OSError:
+                pass
+        return False  # permite el cierre normal
+
+    # ---- acciones ----
+    def do_shot(self) -> None:
+        """Captura la pantalla actual (vale también durante la grabación)."""
+        ok, msg, cmds, path = screenshot(self.vm, self.main_win.out_dir)
+        self.main_win.log_msg(("✔ " if ok else "✖ ") + msg)
+        for c in cmds:
+            self.main_win.log_msg("    $ " + c)
+
+    def toggle_recording(self) -> None:
+        if self.vm in self.main_win.recordings:
+            self.main_win.stop_recording(self.vm)
+        else:
+            self.main_win.start_recording(self.vm)
+        self.update_rec_button()
+
+    def update_rec_button(self) -> None:
+        grabando = self.vm in self.main_win.recordings
+        self.btn_rec.set_label(
+            "⏹ Detener (Ctrl+T)" if grabando else "⏺ Grabar (Ctrl+R)"
+        )
+
+    def on_open_interactive(self, *_args) -> None:
+        """Abre remote-viewer para manejar la máquina de verdad."""
+        uri = vm_display_uri(self.vm)
+        if not uri:
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] Sin URI de pantalla. ¿Está en ejecución?"
+            )
+            return
+        if shutil.which("remote-viewer") is None:
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] Falta el visor. Instálalo con: "
+                "sudo apt install virt-viewer"
+            )
+            return
+        try:
+            subprocess.Popen(
+                ["remote-viewer", uri], start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.main_win.log_msg(f"✔ [{self.vm}] Visor interactivo abierto: {uri}")
+        except OSError as exc:  # noqa: BLE001
+            self.main_win.log_msg(f"✖ [{self.vm}] No se pudo abrir el visor: {exc}")
+
+    # ---- atajos ----
+    def on_key_shot(self, *_args) -> bool:
+        self.do_shot()
+        return True
+
+    def on_key_rec(self, *_args) -> bool:
+        if self.vm not in self.main_win.recordings:
+            self.main_win.start_recording(self.vm)
+            self.update_rec_button()
+        return True
+
+    def on_key_stop(self, *_args) -> bool:
+        if self.vm in self.main_win.recordings:
+            self.main_win.stop_recording(self.vm)
+            self.update_rec_button()
+        return True
+
+
+# ----------------------------------------------------------------------------
 # Diálogo de creación de una nueva máquina virtual
 # ----------------------------------------------------------------------------
 class NewVMDialog(Gtk.Dialog):
@@ -1012,6 +1190,76 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.on_action("shot")
         return True
 
+    def start_recording(self, vm: str, fps: int | None = None) -> None:
+        """Inicia la grabación de una VM (lo usa el botón ⏺ y el visor)."""
+        if fps is None:
+            fps = self.spin_fps.get_value_as_int() if hasattr(self, "spin_fps") else 30
+        if vm in self.recordings:
+            self.log_msg(f"⚠ [{vm}] Ya hay una grabación en curso.")
+            return
+        ok, msg, path, mode = record_start(vm, self.out_dir, fps)
+        self.log_msg(("✔ " if ok else "✖ ") + msg)
+        if not ok:
+            return
+        rec: dict = {"webm": path, "mode": mode, "fps": fps}
+        if mode == "vnc":
+            uri = vm_display_uri(vm) or ""
+            host = uri.split("://", 1)[1]
+            rec["proc"] = subprocess.Popen(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "vnc",
+                    "-framerate", str(fps),
+                    "-i", host,
+                    "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
+                    "-deadline", "realtime", "-cpu-used", "5",
+                    "-pix_fmt", "yuv420p",
+                    path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        elif mode == "frames":
+            rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
+            rec["frames"] = 0
+            rec["stop"] = threading.Event()
+            rec["thread"] = threading.Thread(
+                target=self._frame_loop, args=(vm, rec), daemon=True
+            )
+            rec["thread"].start()
+        self.recordings[vm] = rec
+        self.set_rec_indicator(vm, True)
+
+    def stop_recording(self, vm: str) -> None:
+        """Detiene la grabación de una VM (lo usa el botón ⏹ y el visor)."""
+        rec = self.recordings.pop(vm, None)
+        self.set_rec_indicator(vm, False)
+        if rec is None:
+            # no consta grabación de la app: probar QMP por si acaso
+            ok, msg = record_stop(vm)
+        elif rec["mode"] == "qmp":
+            ok, msg = record_stop(vm)
+        elif rec["mode"] == "vnc":
+            # SIGINT: ffmpeg finaliza el contenedor WebM y cierra bien
+            rec["proc"].send_signal(signal.SIGINT)
+            try:
+                rec["proc"].wait(timeout=15)
+                ok, msg = True, f"[{vm}] Grabación detenida y guardada."
+            except subprocess.TimeoutExpired:  # por si se atranca
+                rec["proc"].kill()
+                ok, msg = True, (
+                    f"[{vm}] Grabación detenida (forzada) y guardada."
+                )
+        else:
+            rec["stop"].set()      # para el bucle de captura
+            rec["thread"].join(timeout=10)
+            self.log_msg(
+                f"— [{vm}] Montando el vídeo ({rec['frames']} fotogramas)…"
+            )
+            ok, msg = record_assemble(rec)
+        self.log_msg(("✔ " if ok else "✖ ") + msg)
+
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
         """Actualiza el indicador ⏺ de una VM en la lista."""
@@ -1105,66 +1353,9 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 for c in cmds:
                     self.log_msg("    $ " + c)
             elif action == "rec_start":
-                ok, msg, path, mode = record_start(vm, self.out_dir, fps)
-                self.log_msg(("✔ " if ok else "✖ ") + msg)
-                if not ok:
-                    continue
-                rec: dict = {"webm": path, "mode": mode, "fps": fps}
-                if mode == "vnc":
-                    uri = vm_display_uri(vm) or ""
-                    host = uri.split("://", 1)[1]
-                    rec["proc"] = subprocess.Popen(
-                        [
-                            "ffmpeg", "-y",
-                            "-f", "vnc",
-                            "-framerate", str(fps),
-                            "-i", host,
-                            "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
-                            "-deadline", "realtime", "-cpu-used", "5",
-                            "-pix_fmt", "yuv420p",
-                            path,
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                elif mode == "frames":
-                    rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
-                    rec["frames"] = 0
-                    rec["stop"] = threading.Event()
-                    rec["thread"] = threading.Thread(
-                        target=self._frame_loop, args=(vm, rec), daemon=True
-                    )
-                    rec["thread"].start()
-                self.recordings[vm] = rec
-                self.set_rec_indicator(vm, True)
+                self.start_recording(vm, fps)
             elif action == "rec_stop":
-                rec = self.recordings.pop(vm, None)
-                self.set_rec_indicator(vm, False)
-                if rec is None:
-                    # no consta grabación de la app: probar QMP por si acaso
-                    ok, msg = record_stop(vm)
-                elif rec["mode"] == "qmp":
-                    ok, msg = record_stop(vm)
-                elif rec["mode"] == "vnc":
-                    # SIGINT: ffmpeg finaliza el contenedor WebM y cierra bien
-                    rec["proc"].send_signal(signal.SIGINT)
-                    try:
-                        rec["proc"].wait(timeout=15)
-                        ok, msg = True, f"[{vm}] Grabación detenida y guardada."
-                    except subprocess.TimeoutExpired:  # por si se atranca
-                        rec["proc"].kill()
-                        ok, msg = True, (
-                            f"[{vm}] Grabación detenida (forzada) y guardada."
-                        )
-                else:
-                    rec["stop"].set()      # para el bucle de captura
-                    rec["thread"].join(timeout=10)
-                    self.log_msg(
-                        f"— [{vm}] Montando el vídeo ({rec['frames']} fotogramas)…"
-                    )
-                    ok, msg = record_assemble(rec)
-                self.log_msg(("✔ " if ok else "✖ ") + msg)
+                self.stop_recording(vm)
             elif action == "preview":
                 uri = vm_display_uri(vm)
                 if not uri:
@@ -1173,18 +1364,9 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                         "gráficos SPICE/VNC?"
                     )
                     continue
-                if shutil.which("remote-viewer") is None:
-                    self.log_msg(
-                        f"⚠ [{vm}] Falta el visor. Instálalo con: "
-                        "sudo apt install virt-viewer"
-                    )
-                    continue
-                cmd = ["remote-viewer", uri]
-                try:
-                    subprocess.Popen(cmd, start_new_session=True)
-                    self.log_msg(f"✔ [{vm}] Visor abierto: {shlex.join(cmd)}")
-                except OSError as exc:  # noqa: BLE001
-                    self.log_msg(f"✖ [{vm}] No se pudo abrir el visor: {exc}")
+                win = VMViewerWindow(self.get_application(), vm, self)
+                win.present()
+                self.log_msg(f"— [{vm}] Visor en vivo abierto ({uri}).")
             elif action == "vm_start":
                 ok, msg, cmd = vm_start(vm)
                 self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
