@@ -766,53 +766,15 @@ class VMViewerWindow(Gtk.Window):
         self.fb_w, self.fb_h = w, h
 
     def on_gvnc_auth(self, conn, *args) -> None:
-        """Elige la autenticación 'ninguna' si el servidor la ofrece
-        (lo normal en QEMU con VNC local sin contraseña).
-
-        La señal entrega un GValueArray con los tipos ofrecidos, un
-        formato que PyGObject no permite leer fácilmente: se intenta
-        por varios caminos y, si ninguno funciona, se prueba la
-        autenticación 1 ('ninguna'), que es la de los VNC locales.
-        """
-        self.main_win.log_msg(f"— [{self.vm}] VNC: el servidor ofrece tipos de auth")
-        tipos: list[int] = []
-        va = args[0] if args else None
-        # Camino 1: el binding lo expone como secuencia
-        try:
-            for v in va:
-                tipos.append(int(v))
-        except Exception:  # noqa: BLE001
-            tipos = []
-        # Camino 2: métodos clásicos de GValueArray
-        if not tipos and va is not None:
-            for nombre in ("get_nth", "nth_value", "get_value"):
-                try:
-                    n = int(va.n_values or va.get_n_values())
-                    for i in range(n):
-                        tipos.append(int(getattr(va, nombre)(i)))
-                    break
-                except Exception:  # noqa: BLE001
-                    tipos = []
-        self.main_win.log_msg(f"— [{self.vm}] VNC: tipos leídos: {tipos}")
-        if 1 in tipos:  # VNC_CONNECTION_AUTH_NONE
-            conn.set_auth_type(1)
-        elif tipos:
-            self.main_win.log_msg(
-                f"⚠ [{self.vm}] VNC: el servidor exige autenticación "
-                f"({tipos}), incompatible con el visor de la app."
-            )
-        else:
-            # Sin poder leer la lista: probar 'ninguna' (VNC local típico).
-            # Si el servidor la rechaza, saltará vnc-auth-failure/unsupported.
-            try:
-                conn.set_auth_type(1)
-                self.main_win.log_msg(
-                    f"— [{self.vm}] VNC: elegida la auth 'ninguna' por descarte"
-                )
-            except Exception as exc:  # noqa: BLE001
-                self.main_win.log_msg(
-                    f"⚠ [{self.vm}] VNC: no se pudo elegir autenticación: {exc}"
-                )
+        """El servidor VNC ofrece varios tipos de autenticación y hay que
+        elegir uno. El binding entrega la lista como GValueArray, que
+        manipular desde Python provocaba una violación de segmento:
+        no se lee; se responde directamente con 'ninguna' (1), la que
+        ofrece QEMU con VNC local sin contraseña. Si el servidor no la
+        ofreciera, gvnc dispararía vnc-auth-unsupported/failure, que
+        quedan registrados en on_gvnc_error()."""
+        self.main_win.log_msg(f"— [{self.vm}] VNC: eligiendo auth 'ninguna'")
+        conn.set_auth_type(1)
 
     def on_gvnc_initialized(self, *args) -> None:
         self.gvnc_ready = True
