@@ -731,7 +731,13 @@ class VMViewerWindow(Gtk.Window):
         def on_connected(*_a):
             self.status.set_text("Conectado; negociando el protocolo…")
             self.main_win.log_msg(f"— [{self.vm}] VNC: TCP conectado")
-            self.conn.initialize()
+            try:
+                self.conn.initialize()
+                self.main_win.log_msg(f"— [{self.vm}] VNC: saludo lanzado")
+            except Exception as exc:  # noqa: BLE001
+                self.main_win.log_msg(
+                    f"✖ [{self.vm}] VNC: fallo al lanzar el saludo: {exc}"
+                )
 
         conn.connect("vnc-connected", on_connected)
         conn.connect("vnc-desktop-rename", lambda *a: (
@@ -768,13 +774,33 @@ class VMViewerWindow(Gtk.Window):
 
     def on_gvnc_auth(self, conn, *args) -> None:
         """Elige la autenticación 'ninguna' si el servidor la ofrece
-        (lo normal en QEMU con VNC local sin contraseña)."""
-        tipos: list = []
-        for a in args:
-            if isinstance(a, (list, tuple)):
-                tipos = list(a)
+        (lo normal en QEMU con VNC local sin contraseña).
+
+        La señal entrega el número de tipos y una DIRECCIÓN de memoria
+        con el array de tipos (unsigned int[]), no una lista: se lee
+        con ctypes. Si algo no encaja, se registra tal cual."""
+        self.main_win.log_msg(f"— [{self.vm}] VNC: auth-choose-type {args}")
+        tipos: list[int] = []
+        try:
+            if len(args) == 2 and isinstance(args[0], int) and isinstance(args[1], int):
+                n, addr = args[0], args[1]
+                crudos = ctypes.string_at(addr, n * 4)
+                tipos = [
+                    int.from_bytes(crudos[i * 4:i * 4 + 4], "little")
+                    for i in range(n)
+                ]
+        except Exception as exc:  # noqa: BLE001
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] VNC: no pude leer la lista de autenticación: {exc}"
+            )
+        self.main_win.log_msg(f"— [{self.vm}] VNC: tipos de auth: {tipos}")
         if 1 in tipos:  # VNC_CONNECTION_AUTH_NONE
             conn.set_auth_type(1)
+        elif tipos:
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] VNC: el servidor exige autenticación "
+                f"({tipos}), incompatible con el visor de la app."
+            )
 
     def on_gvnc_initialized(self, *args) -> None:
         self.gvnc_ready = True
