@@ -578,27 +578,15 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     overlay = Gtk.Overlay()
     color = hex_to_rgba(bg)
 
-    def draw_bg(_da, snap, width, height) -> None:
-        # GTK moderno pasa un Gdk.Snapshot; PyGObject antiguo pasa un
-        # cairo.Context. Se pinta el fondo de color con lo que llegue.
-        if hasattr(snap, "append_color"):
-            snap.append_color(color, Graphene.Rect().init(0.0, 0.0, width, height))
-        else:
-            cr = snap
-            cr.set_source_rgba(color.red, color.green, color.blue, color.alpha)
-            cr.rectangle(0.0, 0.0, width, height)
-            cr.fill()
-
-    da = Gtk.DrawingArea()
-    da.set_draw_func(draw_bg)
-    overlay.set_child(da)
-
+    # El contenido (icono + texto) es el hijo principal y por tanto el
+    # que define el tamaño del botón; el fondo de color se dibuja encima
+    # como hijo superpuesto que ignora el ratón (can_target = False).
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     vbox.set_margin_top(16)
     vbox.set_margin_bottom(16)
     vbox.set_margin_start(16)
     vbox.set_margin_end(16)
-    overlay.add_overlay(vbox)
+    overlay.set_child(vbox)
 
     # Tamaños en unidades Pango (1 punto = 1024): icono ~20 pt,
     # texto ~14 pt en negrita, para botones bien visibles.
@@ -614,6 +602,24 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     )
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
+
+    def draw_bg(_da, snap, width, height) -> None:
+        # GTK moderno pasa un Gdk.Snapshot; PyGObject antiguo pasa un
+        # cairo.Context. Se pinta el fondo de color con lo que llegue.
+        if hasattr(snap, "append_color"):
+            snap.append_color(color, Graphene.Rect().init(0.0, 0.0, width, height))
+        else:
+            cr = snap
+            cr.set_source_rgba(color.red, color.green, color.blue, color.alpha)
+            cr.rectangle(0.0, 0.0, width, height)
+            cr.fill()
+
+    da = Gtk.DrawingArea()
+    da.set_draw_func(draw_bg)
+    da.set_hexpand(True)
+    da.set_vexpand(True)
+    da.set_can_target(False)  # deja pasar el clic al botón
+    overlay.add_overlay(da)
 
     btn.set_child(overlay)
     return btn
