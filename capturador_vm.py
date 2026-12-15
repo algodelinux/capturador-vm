@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from datetime import datetime
 
 import gi
@@ -70,6 +71,18 @@ except (ValueError, ImportError):
 
 JOB_ID = "capturador-vm"
 
+
+def state_color(state: str) -> str:
+    """Color del punto de estado de una VM (paleta de GNOME)."""
+    s = state.lower()
+    if "ejecuc" in s or "running" in s:
+        return "#2ec27e"  # verde: en marcha
+    if "paus" in s or "pause" in s:
+        return "#e66100"  # naranja: pausada
+    if "apag" in s or "shut off" in s or "shutoff" in s:
+        return "#77767b"  # gris: apagada
+    return "#3584e4"  # azul: estados transitorios (arrancando, salvada...)
+
 # Colores de los botones de acción (paleta de GNOME). Cada botón lleva
 # una clase CSS cbtn-<nombre> que pinta su fondo; el texto y el icono
 # heredan el color blanco definido en button.cbtn.
@@ -77,6 +90,9 @@ APP_CSS = """
 button.cbtn {
     color: #ffffff;
     font-weight: bold;
+    border-radius: 12px;
+    padding-top: 6px;
+    padding-bottom: 6px;
 }
 button.cbtn-start    { background-color: #26a269; }
 button.cbtn-shutdown { background-color: #e66100; }
@@ -582,8 +598,22 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         header.pack_end(btn_new)
 
         # ===================== Cuerpo =====================
-        # CSS de la aplicación: colores de fondo de los botones de acción
+        # CSS de la aplicación: colores de fondo de los botones de acción.
+        # Si el CSS no se pudiera aplicar (error de parseo, tema raro...),
+        # el aviso queda visible en stderr y en el registro de operaciones
+        # en vez de quedarse los botones sin color sin explicación.
+        self._pending_css_errors: list[str] = []
         provider = Gtk.CssProvider()
+
+        def on_css_error(_prov, section, error) -> None:
+            msg = f"⚠ CSS no aplicado ({error}) en línea {section.get_end_line() + 1}"
+            print(msg, file=sys.stderr)
+            if hasattr(self, "log"):
+                self.log_msg(msg)
+            else:
+                self._pending_css_errors.append(msg)
+
+        provider.connect("parsing-error", on_css_error)
         provider.load_from_data(APP_CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(),
@@ -613,38 +643,29 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         frame_list.set_vexpand(True)
         box.append(frame_list)
 
+        # Gtk.Stack: página con la lista y página de "sin resultados"
+        self.stack_list = Gtk.Stack()
+        frame_list.set_child(self.stack_list)
+
         scrolled = Gtk.ScrolledWindow()
-        frame_list.set_child(scrolled)
+        self.stack_list.add_named(scrolled, "list")
 
-        self.store = Gtk.ListStore(str, str, str)
-        self.tree = Gtk.TreeView(model=self.store)
-        self.tree.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        # Lista moderna (Gtk.ListBox): filas claras con separadores y
+        # selección múltiple; el buscador filtra con set_filter_func.
+        self.vm_list = Gtk.ListBox()
+        self.vm_list.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        self.vm_list.set_show_separators(True)
+        self.vm_list.set_filter_func(self._row_matches)
+        scrolled.set_child(self.vm_list)
 
-        col_name = Gtk.TreeViewColumn("Máquina virtual", Gtk.CellRendererText(), text=0)
-        col_name.set_expand(True)
-        self.tree.append_column(col_name)
-        col_state = Gtk.TreeViewColumn("Estado", Gtk.CellRendererText(), text=1)
-        self.tree.append_column(col_state)
+        # vm -> fila de la lista (para actualizar indicadores en vivo)
+        self.vm_rows: dict[str, Gtk.ListBoxRow] = {}
 
-        # Indicador de grabación: ⏺ rojo en las VMs que se están grabando
-        rec_renderer = Gtk.CellRendererText()
-
-        def paint_rec(_col, cell, model, itr):
-            if model.get_value(itr, 2):
-                cell.set_property("foreground", "#e01b24")
-            else:
-                cell.set_property("foreground", "#77767b")
-
-        col_rec = Gtk.TreeViewColumn("Grabando", rec_renderer, text=2)
-        col_rec.set_cell_data_func(rec_renderer, paint_rec)
-        self.tree.append_column(col_rec)
-
-        scrolled.set_child(self.tree)
-        self.tree.set_vexpand(True)
-
-        # Tooltip por fila: nombre, estado y si está grabando
-        self.tree.set_has_tooltip(True)
-        self.tree.connect("query-tooltip", self.on_tree_tooltip)
+        # Página vacía: mensaje cuando no hay máquinas o nada coincide
+        self.empty_label = Gtk.Label()
+        self.empty_label.set_margin_top(24)
+        self.empty_label.set_margin_bottom(24)
+        self.stack_list.add_named(self.empty_label, "empty")
 
         # ---- Barra de acciones ----
         actions_frame = Gtk.Frame()
@@ -661,6 +682,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.btn_start = make_vbutton(
             "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
             lambda *_: self.on_action("vm_start"), css_class="cbtn-start")
+        # respaldo: color nativo azul si el CSS propio no cargara
+        self.btn_start.get_style_context().add_class("suggested-action")
         actions.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
@@ -671,6 +694,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.btn_force = make_vbutton(
             "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
             lambda *_: self.on_action("vm_force"), css_class="cbtn-force")
+        # respaldo: color nativo rojo si el CSS propio no cargara
+        self.btn_force.get_style_context().add_class("destructive-action")
         actions.append(self.btn_force)
 
         # Grupo 2: captura y grabación
@@ -687,6 +712,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.btn_rec = make_vbutton(
             "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
             lambda *_: self.on_action("rec_start"), css_class="cbtn-rec")
+        self.btn_rec.get_style_context().add_class("destructive-action")
         actions.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
@@ -720,45 +746,81 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         )
         scrolled_log.set_child(self.log)
 
+        # Avisos de CSS detectados antes de crear el registro
+        for msg in self._pending_css_errors:
+            self.log_msg(msg)
+        self._pending_css_errors.clear()
+
         self.load_vms()
 
     # ------------------------------------------------------------------
-    def on_tree_tooltip(self, _tree, x, y, keyboard, tooltip) -> bool:
-        """Muestra un tooltip con el estado de la máquina bajo el cursor."""
-        res = self.tree.get_path_at_pos(x, y)
-        if not res:
-            return False
-        path, _col, _cx, _cy = res
-        model = self.tree.get_model()
-        try:
-            itr = model.get_iter(path)
-        except Exception:  # noqa: BLE001
-            return False
-        name = model.get_value(itr, 0)
-        state = model.get_value(itr, 1)
-        rec = model.get_value(itr, 2)
-        texto = f"{name} — {state}"
-        if rec:
-            texto += "\n⏺ Grabación de vídeo en curso"
-        tooltip.set_text(texto)
-        return True
+    def make_vm_row(self, vm: dict[str, str]) -> Gtk.ListBoxRow:
+        """Crea una fila de la lista: nombre en negrita, estado con punto
+        de color y marca ⏺ roja si hay grabación en curso."""
+        name = GLib.markup_escape_text(vm["name"])
+        state = GLib.markup_escape_text(vm["state"])
+        color = state_color(vm["state"])
+        row = Gtk.ListBoxRow()
+        row.vm_name = vm["name"]
+        row.set_tooltip_text(f"{vm['name']} — {vm['state']}")
+
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hbox.set_margin_top(8)
+        hbox.set_margin_bottom(8)
+        hbox.set_margin_start(12)
+        hbox.set_margin_end(12)
+        row.set_child(hbox)
+
+        name_lbl = Gtk.Label()
+        name_lbl.set_markup(f"<b>{name}</b>")
+        name_lbl.set_halign(Gtk.Align.START)
+        name_lbl.set_hexpand(True)
+        hbox.append(name_lbl)
+
+        # Indicador de grabación (⏺ rojo) o hueco vacío para no bailar
+        rec_lbl = Gtk.Label()
+        row.rec_lbl = rec_lbl
+        hbox.append(rec_lbl)
+        if vm["name"] in self.recordings:
+            self._paint_rec(row, True)
+
+        state_lbl = Gtk.Label()
+        state_lbl.set_markup(f'<span foreground="{color}">● {state}</span>')
+        hbox.append(state_lbl)
+        return row
+
+    @staticmethod
+    def _paint_rec(row: Gtk.ListBoxRow, on: bool) -> None:
+        """Pinta (o limpia) el indicador ⏺ de grabación de una fila."""
+        row.rec_lbl.set_markup(
+            '<span foreground="#e01b24">⏺</span>' if on else ""
+        )
 
     # ------------------------------------------------------------------
-    def refilter(self) -> None:
-        """Reconstruye la lista aplicando el filtro del buscador.
-
-        Se guarda la lista completa en self.all_vms y aquí se copian al
-        modelo solo las que coinciden con el texto buscado. Este enfoque
-        directo evita TreeModelFilter, que en algunos sistemas ocultaba
-        todas las filas aunque la función de visibilidad dijera True.
-        """
+    def _row_matches(self, row: Gtk.ListBoxRow) -> bool:
+        """Filtro del buscador aplicado a cada fila de la lista."""
         text = self.search.get_text().strip().lower()
-        self.store.clear()
-        for vm in self.all_vms:
-            if text and text not in vm["name"].lower():
-                continue
-            rec = "⏺" if vm["name"] in self.recordings else ""
-            self.store.append([vm["name"], vm["state"], rec])
+        return not text or text in row.vm_name.lower()
+
+    def refilter(self) -> None:
+        """Aplica el filtro del buscador y cambia a la página vacía si
+        no queda ninguna fila visible."""
+        self.vm_list.invalidate_filter()
+        text = self.search.get_text().strip().lower()
+        visible = [
+            vm for vm in self.all_vms
+            if not text or text in vm["name"].lower()
+        ]
+        if visible:
+            self.stack_list.set_visible_child_name("list")
+        else:
+            if self.all_vms:
+                self.empty_label.set_text("Ninguna máquina coincide con la búsqueda")
+            else:
+                self.empty_label.set_text(
+                    "No hay máquinas.\n¿Está libvirtd en marcha? (systemctl status libvirtd)"
+                )
+            self.stack_list.set_visible_child_name("empty")
 
     # ------------------------------------------------------------------
     def log_msg(self, text: str) -> None:
@@ -772,6 +834,14 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------------
     def load_vms(self) -> None:
         self.all_vms = list_vms()
+        # Reconstruye las filas de la lista
+        for row in self.vm_rows.values():
+            self.vm_list.remove(row)
+        self.vm_rows.clear()
+        for vm in self.all_vms:
+            row = self.make_vm_row(vm)
+            self.vm_rows[vm["name"]] = row
+            self.vm_list.append(row)
         self.refilter()
         if not self.all_vms:
             self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
@@ -787,14 +857,13 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
         """Actualiza el indicador ⏺ de una VM en la lista."""
-        for row in self.store:
-            if row[0] == vm:
-                row[2] = "⏺" if recording else ""
+        row = self.vm_rows.get(vm)
+        if row:
+            self._paint_rec(row, recording)
 
     # ------------------------------------------------------------------
     def selected_vms(self) -> list[str]:
-        model, paths = self.tree.get_selection().get_selected_rows()
-        return [model[p][0] for p in paths]
+        return [row.vm_name for row in self.vm_list.get_selected_rows()]
 
     # ------------------------------------------------------------------
     def on_settings(self, _btn: Gtk.Button) -> None:
