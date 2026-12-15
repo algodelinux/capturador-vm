@@ -678,8 +678,28 @@ class VncClient:
         self._open = True
         self.on_init(self.w, self.h)
         self._send(struct.pack(">BBHHHH", 3, 0, 0, 0, self.w, self.h))
+        # Vigilancia del silencio: solo el byte de tipo de mensaje lleva
+        # límite; si el servidor calla 5 s se pide un refresco completo
+        # y, si persiste, se declara el problema (antes la conexión se
+        # quedaba congelada sin error alguno).
+        silencios = 0
         while True:
-            tipo = self._recv(1)[0]
+            self.sock.settimeout(5)
+            try:
+                tipo = self._recv(1)[0]
+            except socket.timeout:
+                silencios += 1
+                if silencios >= 2:
+                    raise ConnectionError(
+                        "el servidor VNC dejó de enviar datos (10 s "
+                        "de silencio pese a los refrescos solicitados)"
+                    )
+                self._log("VNC: sin datos en 5 s; pidiendo refresco completo")
+                self._send(struct.pack(">BBHHHH", 3, 0, 0, 0,
+                                       self.w, self.h))
+                continue
+            silencios = 0
+            self.sock.settimeout(None)  # resto del mensaje: sin límite
             if tipo == 0:      # FramebufferUpdate
                 self._recv(1)  # padding
                 nrect = struct.unpack(">H", self._recv(2))[0]
