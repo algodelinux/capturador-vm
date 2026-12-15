@@ -321,7 +321,9 @@ class VMPreviewWindow(Gtk.Window):
                 session.set_property("uri", uri)
                 self.session = session
                 viewer = SpiceClientGtk.Display.new(session, 0)
+                session.connect("channel-new", self.on_channel_new)
                 session.connect()
+                self.main_win.log_msg(f"— [{vm}] Conectando a {uri}…")
             except Exception as exc:  # noqa: BLE001
                 viewer = None
                 self.main_win.log_msg(f"⚠ [{vm}] Error SPICE: {exc}")
@@ -331,6 +333,7 @@ class VMPreviewWindow(Gtk.Window):
                 viewer = GtkVnc.Display()
                 viewer.set_scaling(True)
                 viewer.open_host(host, str(port))
+                self.main_win.log_msg(f"— [{vm}] Conectando a {uri}…")
             except Exception as exc:  # noqa: BLE001
                 viewer = None
                 self.main_win.log_msg(f"⚠ [{vm}] Error VNC: {exc}")
@@ -351,7 +354,44 @@ class VMPreviewWindow(Gtk.Window):
             except AttributeError:
                 pass
 
+        # Estado de la conexión: se ve mientras se conecta y desaparece
+        # unos segundos después de abrirse la sesión.
+        self.status = Gtk.Label(label=f"Conectando a {uri}…")
+        self.status.set_margin_top(6)
+        box.append(self.status)
         box.append(viewer)
+
+    def on_channel_new(self, _session, channel) -> None:
+        """Escucha el canal principal de SPICE para saber si la conexión
+        se abre o falla, y lo anota en el registro de operaciones."""
+        if isinstance(channel, SpiceClientGlib.MainChannel):
+            channel.connect_after("event", self.on_channel_event)
+
+    def on_channel_event(self, _channel, event) -> None:
+        ev = SpiceClientGlib.ChannelEvent
+        if event == ev.SPICE_CHANNEL_OPENED:
+            self.main_win.log_msg(f"✔ [{self.vm}] Visor conectado.")
+            self.status.set_text("Conectado ✔")
+
+            def hide_status() -> bool:
+                self.status.set_visible(False)
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add_seconds(2, hide_status)
+            return
+        causas = {
+            ev.SPICE_CHANNEL_ERROR_CONNECT: (
+                "no se pudo conectar. ¿Está la máquina en marcha y el "
+                "puerto SPICE accesible desde esta sesión?"
+            ),
+            ev.SPICE_CHANNEL_ERROR_AUTH: "error de autenticación",
+            ev.SPICE_CHANNEL_ERROR_TLS: "error de TLS",
+            ev.SPICE_CHANNEL_ERROR_LINK: "error de enlace con el servidor",
+        }
+        if event in causas:
+            msg = f"✖ [{self.vm}] SPICE: {causas[event]}"
+            self.main_win.log_msg(msg)
+            self.status.set_text(causas[event])
 
     @staticmethod
     def parse_host_port(uri: str, default_port: int) -> tuple[str, int]:
