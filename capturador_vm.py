@@ -36,7 +36,6 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
-import sys
 from datetime import datetime
 
 import gi
@@ -51,6 +50,12 @@ except (ValueError, ImportError):
     HAVE_ADW = False
 
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+try:
+    gi.require_version("Graphene", "1.0")
+    from gi.repository import Graphene  # type: ignore
+except (ValueError, ImportError):  # pragma: no cover
+    Graphene = None
 
 try:
     gi.require_version("SpiceClientGtk", "3.0")
@@ -83,36 +88,9 @@ def state_color(state: str) -> str:
         return "#77767b"  # gris: apagada
     return "#3584e4"  # azul: estados transitorios (arrancando, salvada...)
 
-# Colores de los botones de acción (paleta de GNOME). Cada botón lleva
-# una clase CSS cbtn-<nombre> que pinta su fondo; el texto y el icono
-# heredan el color blanco definido en button.cbtn.
-APP_CSS = """
-button.cbtn {
-    color: #ffffff;
-    font-weight: bold;
-    border-radius: 12px;
-    padding-top: 6px;
-    padding-bottom: 6px;
-}
-button.cbtn-start    { background-color: #26a269; }
-button.cbtn-shutdown { background-color: #e66100; }
-button.cbtn-force    { background-color: #e01b24; }
-button.cbtn-view     { background-color: #3584e4; }
-button.cbtn-shot     { background-color: #813d9c; }
-button.cbtn-rec      { background-color: #e01b24; }
-button.cbtn-stop     { background-color: #77767b; }
-button.cbtn-cmd      { background-color: #9a9996; }
-button.cbtn-start:hover    { background-color: #1f7a4d; }
-button.cbtn-shutdown:hover { background-color: #b04a00; }
-button.cbtn-force:hover    { background-color: #a0131a; }
-button.cbtn-view:hover     { background-color: #1c71d8; }
-button.cbtn-shot:hover     { background-color: #613283; }
-button.cbtn-rec:hover      { background-color: #a0131a; }
-button.cbtn-stop:hover     { background-color: #5e5c64; }
-button.cbtn-cmd:hover      { background-color: #77767b; }
-"""
-
-
+# Colores de los botones de acción (paleta de GNOME): ver make_vbutton,
+# que pinta el fondo dibujándolo en código (Gtk.DrawingArea) para que el
+# color se vea igual en cualquier tema o escritorio.
 # ----------------------------------------------------------------------------
 # Utilidades de sistema
 # ----------------------------------------------------------------------------
@@ -536,32 +514,54 @@ class NewVMDialog(Gtk.Dialog):
 # ----------------------------------------------------------------------------
 # Interfaz gráfica
 # ----------------------------------------------------------------------------
-def make_vbutton(icon: str, label: str, tooltip: str, cb, css_class: str | None = None) -> Gtk.Button:
-    """Botón grande y claro: icono encima y texto debajo (estilo GNOME).
+def hex_to_rgba(hexstr: str) -> Gdk.RGBA:
+    """Convierte '#26a269' en un Gdk.RGBA (blanco opaco si fallara)."""
+    rgba = Gdk.RGBA()
+    if not rgba.parse(hexstr):
+        rgba.parse("#3584e4")
+    return rgba
 
-    Si se pasa `css_class` (p. ej. "cbtn-start"), el fondo del botón se
-    pinta con el color definido en APP_CSS y el texto hereda el blanco.
-    El selector de variación U+FE0E fuerza la presentación de texto del
-    glifo, necesaria para que el color heredado se aplique de verdad.
+
+def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button:
+    """Botón grande: icono encima y texto debajo, fondo de color sólido.
+
+    El fondo se pinta con un Gtk.DrawingArea dentro de un Gtk.Overlay, es
+    decir, dibujado en código y NO con CSS del tema: así el color se ve
+    igual en GNOME, Xfce o cualquier tema, sin depender de hojas de
+    estilo. El selector U+FE0E fuerza la presentación de texto del glifo
+    del icono para que el color blanco heredado se aplique de verdad.
     """
     btn = Gtk.Button()
     btn.set_tooltip_text(tooltip)
     btn.connect("clicked", cb)
-    if css_class:
-        btn.get_style_context().add_class(css_class)
+
+    overlay = Gtk.Overlay()
+    color = hex_to_rgba(bg)
+
+    def draw_bg(_da, snapshot, width, height) -> None:
+        snapshot.append_color(color, Graphene.Rect().init(0.0, 0.0, width, height))
+
+    da = Gtk.DrawingArea()
+    da.set_draw_func(draw_bg)
+    overlay.set_child(da)
+
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     vbox.set_margin_top(8)
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
+    overlay.set_overlay(vbox)
+
     icon_lbl = Gtk.Label()
-    icon_lbl.set_markup(icon + "\uFE0E")
+    icon_lbl.set_markup(f'<span foreground="#ffffff">{icon}\uFE0E</span>')
     icon_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(icon_lbl)
-    text_lbl = Gtk.Label(label=label)
+    text_lbl = Gtk.Label()
+    text_lbl.set_markup(f'<span foreground="#ffffff"><b>{label}</b></span>')
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
-    btn.set_child(vbox)
+
+    btn.set_child(overlay)
     return btn
 
 
@@ -598,29 +598,6 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         header.pack_end(btn_new)
 
         # ===================== Cuerpo =====================
-        # CSS de la aplicación: colores de fondo de los botones de acción.
-        # Si el CSS no se pudiera aplicar (error de parseo, tema raro...),
-        # el aviso queda visible en stderr y en el registro de operaciones
-        # en vez de quedarse los botones sin color sin explicación.
-        self._pending_css_errors: list[str] = []
-        provider = Gtk.CssProvider()
-
-        def on_css_error(_prov, section, error) -> None:
-            msg = f"⚠ CSS no aplicado ({error}) en línea {section.get_end_line() + 1}"
-            print(msg, file=sys.stderr)
-            if hasattr(self, "log"):
-                self.log_msg(msg)
-            else:
-                self._pending_css_errors.append(msg)
-
-        provider.connect("parsing-error", on_css_error)
-        provider.load_from_data(APP_CSS.encode("utf-8"))
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(10)
         box.set_margin_bottom(10)
@@ -671,59 +648,60 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         actions_frame = Gtk.Frame()
         box.append(actions_frame)
 
-        actions = Gtk.Box(spacing=6, homogeneous=True)
+        actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         actions.set_margin_top(10)
         actions.set_margin_bottom(10)
         actions.set_margin_start(10)
         actions.set_margin_end(10)
         actions_frame.set_child(actions)
 
-        # Grupo 1: gestión de máquinas
+        # Fila 1: gestión de máquinas
+        row_manage = Gtk.Box(spacing=6, homogeneous=True)
+        actions.append(row_manage)
+
         self.btn_start = make_vbutton(
             "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
-            lambda *_: self.on_action("vm_start"), css_class="cbtn-start")
-        # respaldo: color nativo azul si el CSS propio no cargara
-        self.btn_start.get_style_context().add_class("suggested-action")
-        actions.append(self.btn_start)
+            lambda *_: self.on_action("vm_start"), bg="#26a269")
+        row_manage.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
             "⏻", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
-            lambda *_: self.on_action("vm_shutdown"), css_class="cbtn-shutdown")
-        actions.append(self.btn_shutdown)
+            lambda *_: self.on_action("vm_shutdown"), bg="#e66100")
+        row_manage.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
             "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
-            lambda *_: self.on_action("vm_force"), css_class="cbtn-force")
-        # respaldo: color nativo rojo si el CSS propio no cargara
-        self.btn_force.get_style_context().add_class("destructive-action")
-        actions.append(self.btn_force)
+            lambda *_: self.on_action("vm_force"), bg="#e01b24")
+        row_manage.append(self.btn_force)
 
-        # Grupo 2: captura y grabación
         self.btn_view = make_vbutton(
             "👁", "Ver pantalla", "Ver la pantalla de la máquina en directo",
-            lambda *_: self.on_action("preview"), css_class="cbtn-view")
-        actions.append(self.btn_view)
+            lambda *_: self.on_action("preview"), bg="#3584e4")
+        row_manage.append(self.btn_view)
+
+        # Fila 2: captura y grabación
+        row_capture = Gtk.Box(spacing=6, homogeneous=True)
+        actions.append(row_capture)
 
         self.btn_shot = make_vbutton(
             "📸", "Capturar", "Guardar una captura PNG de las seleccionadas",
-            lambda *_: self.on_action("shot"), css_class="cbtn-shot")
-        actions.append(self.btn_shot)
+            lambda *_: self.on_action("shot"), bg="#813d9c")
+        row_capture.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
             "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
-            lambda *_: self.on_action("rec_start"), css_class="cbtn-rec")
-        self.btn_rec.get_style_context().add_class("destructive-action")
-        actions.append(self.btn_rec)
+            lambda *_: self.on_action("rec_start"), bg="#e01b24")
+        row_capture.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
             "⏹", "Detener", "Detener las grabaciones en curso",
-            lambda *_: self.on_action("rec_stop"), css_class="cbtn-stop")
-        actions.append(self.btn_stop)
+            lambda *_: self.on_action("rec_stop"), bg="#77767b")
+        row_capture.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
             "📋", "Comandos", "Mostrar los comandos virsh equivalentes",
-            lambda *_: self.on_action("dry_run"), css_class="cbtn-cmd")
-        actions.append(self.btn_copy)
+            lambda *_: self.on_action("dry_run"), bg="#9a9996")
+        row_capture.append(self.btn_copy)
 
         # ---- Registro plegable ----
         self.expander = Gtk.Expander(label="Registro de operaciones")
@@ -745,11 +723,6 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             "usa los botones de abajo.\n"
         )
         scrolled_log.set_child(self.log)
-
-        # Avisos de CSS detectados antes de crear el registro
-        for msg in self._pending_css_errors:
-            self.log_msg(msg)
-        self._pending_css_errors.clear()
 
         self.load_vms()
 
