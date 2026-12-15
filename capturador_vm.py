@@ -694,6 +694,12 @@ class VncClient:
                             # un rect malformado no puede matar la
                             # conexión: se descarta y se sigue en vivo
                             self._log(f"VNC: bloque descartado ({exc})")
+                    elif enc == 1:          # CopyRect: scroll de consola
+                        sx, sy = struct.unpack(">hh", self._recv(4))
+                        try:
+                            self.on_copyrect(sx, sy, x, y, rw, rh)
+                        except Exception as exc:  # noqa: BLE001
+                            self._log(f"VNC: copyrect descartado ({exc})")
                     elif enc == -223:       # nueva resolución del escritorio
                         self.w, self.h = rw, rh
                         self._log(f"VNC: nueva resolución {rw}×{rh}")
@@ -842,6 +848,8 @@ class VMViewerWindow(Gtk.Window):
         host, port = vnc_host_port(self.uri)
         self.fb_w = self.fb_h = 0
         self.dirty = False
+        self.rect_n = 0
+        self.rect_mb = 0.0
         self.conn = VncClient(
             host, port,
             on_init=self.on_vnc_init,
@@ -874,6 +882,26 @@ class VMViewerWindow(Gtk.Window):
 
         GLib.idle_add(ui)
 
+    def on_vnc_copyrect(self, sx: int, sy: int, dx: int, dy: int,
+                        w: int, h: int) -> None:
+        """Scroll: copia una región del propio framebuffer (hilo VNC)."""
+        if not self.vnc_buf or w <= 0 or h <= 0 or not self.fb_w:
+            return
+        stride = self.fb_w * 4
+        sx = max(0, min(sx, self.fb_w - 1))
+        sy = max(0, min(sy, self.fb_h - 1))
+        dx = max(0, min(dx, self.fb_w - 1))
+        dy = max(0, min(dy, self.fb_h - 1))
+        w = min(w, self.fb_w - max(sx, dx))
+        h = min(h, self.fb_h - max(sy, dy))
+        # si origen y destino se solapan, copiar en dirección segura
+        filas = range(h - 1, -1, -1) if dy >= sy else range(h)
+        for fila in filas:
+            o = (dy + fila) * stride + dx * 4
+            i = (sy + fila) * stride + sx * 4
+            self.vnc_buf[o:o + w * 4] = self.vnc_buf[i:i + w * 4]
+        self.dirty = True
+
     def on_vnc_rect(self, x: int, y: int, w: int, h: int, data: bytes) -> None:
         """Bloque de píxeles BGRX recibido (hilo VNC: solo buffers).
 
@@ -881,6 +909,8 @@ class VMViewerWindow(Gtk.Window):
         framebuffer (cambios de modo de vídeo del invitado durante el
         arranque), se recorta en vez de reventar el hilo VNC, que dejaría
         la imagen congelada."""
+        self.rect_n += 1
+        self.rect_mb += (w * h * 4) / (1024 * 1024)
         if not self.vnc_buf or w <= 0 or h <= 0 or not self.fb_w:
             return
         stride = self.fb_w * 4
@@ -915,6 +945,13 @@ class VMViewerWindow(Gtk.Window):
     def render_if_dirty(self) -> bool:
         """Pinta el framebuffer en la ventana como mucho 5 veces por segundo
         (convertir píxeles en Python es caro y con 5 fps va sobrado)."""
+        # pulsómetro: bloques y megas recibidos (vital sign del flujo VNC)
+        self._tick = getattr(self, "_tick", 0) + 1
+        if self._tick % 10 == 0 and self.interactive:
+            self.status.set_text(
+                f"Pantalla de {self.vm} — VNC interactivo "
+                f"({self.rect_n} bloques, {self.rect_mb:.1f} MB)"
+            )
         if not self.dirty or not getattr(self, "vnc_buf", None):
             return GLib.SOURCE_CONTINUE
         self.dirty = False
