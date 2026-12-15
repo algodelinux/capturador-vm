@@ -536,6 +536,7 @@ class VncClient:
         self.on_log = on_log        # on_log(mensaje de diagnóstico)
         self.sock = None
         self._open = False
+        self._stopping = False
         self._lock = threading.Lock()
         self.w = 0
         self.h = 0
@@ -556,7 +557,10 @@ class VncClient:
                                max(0, x) & 0xFFFF, max(0, y) & 0xFFFF))
 
     def stop(self) -> None:
+        """Cierre intencionado (ventana): el hilo lector no debe
+        anunciarlo como error en el registro."""
         with self._lock:
+            self._stopping = True
             self._open = False
             self._close()
 
@@ -573,6 +577,8 @@ class VncClient:
         self.sock = None
 
     def _fail(self, msg: str) -> None:
+        if getattr(self, "_stopping", False):
+            return  # cierre pedido por el usuario: silencio
         with self._lock:
             self._open = False
             self._close()
