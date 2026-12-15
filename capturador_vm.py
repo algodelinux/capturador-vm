@@ -724,10 +724,16 @@ class VMViewerWindow(Gtk.Window):
         for sig in ("vnc-error", "vnc-auth-unsupported", "vnc-auth-failure"):
             conn.connect(sig, self.on_gvnc_error)
         conn.connect("vnc-auth-choose-type", self.on_gvnc_auth)
-        # Diagnóstico del saludo VNC: cada etapa queda en el registro
-        conn.connect("vnc-connected", lambda *a: (
-            self.status.set_text("Conectado; negociando el protocolo…"),
-            self.main_win.log_msg(f"— [{self.vm}] VNC: TCP conectado")))
+        # Diagnóstico del saludo VNC: cada etapa queda en el registro.
+        # Importante: con la API de bajo nivel, tras conectar el TCP hay
+        # que lanzar el saludo RFB con initialize() (el widget de gtk-vnc
+        # lo hace internamente; aquí no lo hay).
+        def on_connected(*_a):
+            self.status.set_text("Conectado; negociando el protocolo…")
+            self.main_win.log_msg(f"— [{self.vm}] VNC: TCP conectado")
+            self.conn.initialize()
+
+        conn.connect("vnc-connected", on_connected)
         conn.connect("vnc-desktop-rename", lambda *a: (
             self.main_win.log_msg(f"— [{self.vm}] VNC: escritorio identificado")))
         conn.connect("vnc-pixel-format-changed", lambda *a: (
