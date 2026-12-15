@@ -231,27 +231,47 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
     return True, f"[{vm}] Apagado ACPI solicitado (el sistema se cierra con calma).", cmd_str
 
 
+def vm_disk_path(vm: str) -> str | None:
+    """Ruta real del disco qcow2 de una VM (primera imagen encontrada),
+    consultada a libvirt en vez de suponer la carpeta por defecto."""
+    _c, out = run_cmd(["virsh", "domblkdisk", vm])
+    for line in out.splitlines():
+        partes = line.split()
+        if len(partes) >= 2 and partes[1].endswith(".qcow2"):
+            return partes[1]
+    return None
+
+
 def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
     """Elimina la definición de una VM (virsh undefine) y opcionalmente
     su disco qcow2. Devuelve (ok, mensaje, comando)."""
+    # Ruta real del disco, consultada ANTES de quitar la definición
+    disco = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
+
     cmd = ["virsh", "undefine", vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
         return False, f"[{vm}] Error al eliminar: {out}", cmd_str
     msg = f"[{vm}] Máquina eliminada de libvirt."
-    img = f"/var/lib/libvirt/images/{vm}.qcow2"
     if delete_disk:
-        if os.path.exists(img):
-            if run_cmd(["rm", "-f", img])[0] == 0:
-                msg += f" Disco borrado: {img}"
-                cmd_str += f" ; rm -f {img}"
+        # El disco pertenece a root/libvirt-qemu: se borra con la API de
+        # libvirt (virsh vol-delete), que sí tiene permisos. Un "rm"
+        # desde la aplicación fallaría por permisos.
+        if os.path.exists(disco):
+            code, out = run_cmd(["virsh", "vol-delete", disco])
+            if code == 0:
+                msg += f" Disco borrado: {disco}"
+                cmd_str += f" ; virsh vol-delete {shlex.quote(disco)}"
             else:
-                msg += f" Aviso: no se pudo borrar el disco {img} (¿permisos?)"
+                msg += (
+                    f" Aviso: no se pudo borrar el disco ({out.strip()}). "
+                    f"Prueba a mano: virsh vol-delete {shlex.quote(disco)}"
+                )
         else:
-            msg += f" No había disco que borrar ({img} no existe)."
-    elif os.path.exists(img):
-        msg += f" El disco se conserva en {img} (bórralo a mano si no lo quieres)."
+            msg += f" No había disco que borrar ({disco} no existe)."
+    elif os.path.exists(disco):
+        msg += f" El disco se conserva en {disco}."
     return True, msg, cmd_str
 
 
@@ -973,7 +993,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                         "casilla si además quieres borrar su disco."
                     ),
                 )
-                img = f"/var/lib/libvirt/images/{vm}.qcow2"
+                img = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
                 check_disk = Gtk.CheckButton(
                     label=f"Borrar también el disco:\n{img}"
                     if os.path.exists(img)
