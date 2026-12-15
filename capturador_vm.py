@@ -33,6 +33,7 @@ Uso:
 from __future__ import annotations
 
 import ctypes
+import faulthandler
 import os
 import re
 import shlex
@@ -81,6 +82,10 @@ except (ValueError, ImportError):
 # visor de la propia aplicación.
 
 JOB_ID = "capturador-vm"
+
+# Ante una violación de segmento en el código nativo (p. ej. GVnc), imprime
+# la pila de Python del momento del cras para poder diagnosticar la línea.
+faulthandler.enable()
 
 
 def state_color(state: str) -> str:
