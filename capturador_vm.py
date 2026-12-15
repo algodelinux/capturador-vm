@@ -494,8 +494,16 @@ class NewVMDialog(Gtk.Dialog):
 # ----------------------------------------------------------------------------
 # Interfaz gráfica
 # ----------------------------------------------------------------------------
-def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
-    """Botón grande y claro: icono encima y texto debajo (estilo GNOME)."""
+def make_vbutton(
+    icon: str, label: str, tooltip: str, cb, color: str | None = None
+) -> Gtk.Button:
+    """Botón grande y claro: icono encima y texto debajo (estilo GNOME).
+
+    Si se pasa `color` (hex, p. ej. "#2ec27e"), el icono se pinta con ese
+    color. El selector de variación U+FE0E fuerza la presentación de texto
+    del glifo para que el color de primer plano se aplique de verdad
+    (si no, los emojis se renderizan con su color propio e ignoran el span).
+    """
     btn = Gtk.Button()
     btn.set_tooltip_text(tooltip)
     btn.connect("clicked", cb)
@@ -504,7 +512,11 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
-    icon_lbl = Gtk.Label(label=icon)
+    icon_lbl = Gtk.Label()
+    if color:
+        icon_lbl.set_markup(f'<span foreground="{color}">{icon}\uFE0E</span>')
+    else:
+        icon_lbl.set_text(icon)
     icon_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(icon_lbl)
     text_lbl = Gtk.Label(label=label)
@@ -617,49 +629,45 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         # Grupo 1: gestión de máquinas
         self.btn_start = make_vbutton(
             "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
-            lambda *_: self.on_action("vm_start"))
+            lambda *_: self.on_action("vm_start"), color="#26a269")
         self.btn_start.get_style_context().add_class("suggested-action")
         actions.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
             "⏻", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
-            lambda *_: self.on_action("vm_shutdown"))
+            lambda *_: self.on_action("vm_shutdown"), color="#e66100")
         actions.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
             "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
-            lambda *_: self.on_action("vm_force"))
+            lambda *_: self.on_action("vm_force"), color="#e01b24")
         self.btn_force.get_style_context().add_class("destructive-action")
         actions.append(self.btn_force)
-
-        # Separador entre grupos
-        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        actions.append(sep)
 
         # Grupo 2: captura y grabación
         self.btn_view = make_vbutton(
             "👁", "Ver pantalla", "Ver la pantalla de la máquina en directo",
-            lambda *_: self.on_action("preview"))
+            lambda *_: self.on_action("preview"), color="#3584e4")
         actions.append(self.btn_view)
 
         self.btn_shot = make_vbutton(
             "📸", "Capturar", "Guardar una captura PNG de las seleccionadas",
-            lambda *_: self.on_action("shot"))
+            lambda *_: self.on_action("shot"), color="#813d9c")
         actions.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
             "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
-            lambda *_: self.on_action("rec_start"))
+            lambda *_: self.on_action("rec_start"), color="#e01b24")
         actions.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
             "⏹", "Detener", "Detener las grabaciones en curso",
-            lambda *_: self.on_action("rec_stop"))
+            lambda *_: self.on_action("rec_stop"), color="#9a9996")
         actions.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
             "📋", "Comandos", "Mostrar los comandos virsh equivalentes",
-            lambda *_: self.on_action("dry_run"))
+            lambda *_: self.on_action("dry_run"), color="#77767b")
         actions.append(self.btn_copy)
 
         # ---- Registro plegable ----
