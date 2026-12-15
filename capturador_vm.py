@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
@@ -189,10 +190,13 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str], str]:
 def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
     """Inicia la grabación de una VM. Devuelve (ok, mensaje, webm, modo).
 
-    modos:
+    modos, por orden de preferencia:
       - "qmp": grabación nativa de QEMU 9.1+ (record-start).
-      - "frames": plan B para QEMUs sin record-start: la app captura
-        fotogramas con "virsh screenshot" y luego los monta con ffmpeg.
+      - "vnc": ffmpeg leyendo el VNC de la máquina (demuxer "-f vnc").
+        Requiere gráficos VNC (las VMs creadas por la app lo usan,
+        escuchando solo en 127.0.0.1) y el paquete ffmpeg.
+      - "frames": último recurso: la app captura fotogramas con
+        "virsh screenshot" y luego los monta con ffmpeg.
     """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     webm = os.path.join(out_dir, f"grabacion-{vm}-{stamp}.webm")
@@ -209,7 +213,21 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
         if code == 0 and '"error"' not in out:
             return True, f"[{vm}] Grabando → {webm}", webm, "qmp"
 
-    # 2) Plan B: fotogramas periódicos montados con ffmpeg
+    # 2) VNC + ffmpeg: vídeo continuo sin tocar la interfaz
+    uri = vm_display_uri(vm)
+    if (
+        uri
+        and uri.startswith("vnc://")
+        and shutil.which("ffmpeg") is not None
+    ):
+        return (
+            True,
+            f"[{vm}] Grabando vía VNC ({fps} fps) → {webm}",
+            webm,
+            "vnc",
+        )
+
+    # 3) Plan C: fotogramas periódicos montados con ffmpeg
     if shutil.which("ffmpeg") is None:
         return (
             False,
@@ -219,12 +237,15 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
             "",
             "",
         )
-    return (
-        True,
-        f"[{vm}] Grabando por fotogramas ({fps} fps) → {webm}",
-        webm,
-        "frames",
-    )
+    if uri and uri.startswith("spice://"):
+        self_msg = (
+            f"[{vm}] La máquina usa SPICE, que no permite grabar con ffmpeg. "
+            "Grabando por fotogramas (para grabación continua, crea la "
+            "máquina con gráficos VNC)."
+        )
+    else:
+        self_msg = f"[{vm}] Grabando por fotogramas ({fps} fps) → {webm}"
+    return True, self_msg, webm, "frames"
 
 
 def record_stop(vm: str) -> tuple[bool, str]:
@@ -387,7 +408,7 @@ def vm_create(
         "--vcpus", str(vcpus),
         "--cdrom", iso,
         "--disk", f"path={img},size={disk_gb},format=qcow2",
-        "--graphics", "spice",
+        "--graphics", "vnc,listen=127.0.0.1",
         "--osinfo", "detect=on,require=off",
         "--noautoconsole",
     ]
@@ -400,7 +421,7 @@ def vm_create(
             "--name", name, "--memory", str(ram_mb),
             "--vcpus", str(vcpus), "--cdrom", iso,
             "--disk", f"path={img},size={disk_gb},format=qcow2",
-            "--graphics", "spice", "--os-variant", "generic",
+            "--graphics", "vnc,listen=127.0.0.1", "--os-variant", "generic",
             "--noautoconsole",
         ]
         code, out = run_cmd(cmd)
@@ -1089,7 +1110,25 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 if not ok:
                     continue
                 rec: dict = {"webm": path, "mode": mode, "fps": fps}
-                if mode == "frames":
+                if mode == "vnc":
+                    uri = vm_display_uri(vm) or ""
+                    host = uri.split("://", 1)[1]
+                    rec["proc"] = subprocess.Popen(
+                        [
+                            "ffmpeg", "-y",
+                            "-f", "vnc",
+                            "-framerate", str(fps),
+                            "-i", host,
+                            "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
+                            "-deadline", "realtime", "-cpu-used", "5",
+                            "-pix_fmt", "yuv420p",
+                            path,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                elif mode == "frames":
                     rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
                     rec["frames"] = 0
                     rec["stop"] = threading.Event()
@@ -1107,6 +1146,17 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                     ok, msg = record_stop(vm)
                 elif rec["mode"] == "qmp":
                     ok, msg = record_stop(vm)
+                elif rec["mode"] == "vnc":
+                    # SIGINT: ffmpeg finaliza el contenedor WebM y cierra bien
+                    rec["proc"].send_signal(signal.SIGINT)
+                    try:
+                        rec["proc"].wait(timeout=15)
+                        ok, msg = True, f"[{vm}] Grabación detenida y guardada."
+                    except subprocess.TimeoutExpired:  # por si se atranca
+                        rec["proc"].kill()
+                        ok, msg = True, (
+                            f"[{vm}] Grabación detenida (forzada) y guardada."
+                        )
                 else:
                     rec["stop"].set()      # para el bucle de captura
                     rec["thread"].join(timeout=10)
