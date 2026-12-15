@@ -1726,30 +1726,24 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                     buttons=Gtk.ButtonsType.YES_NO,
                     text=f"¿Eliminar la máquina '{vm}'?",
                     secondary_text=(
-                        "Se quitará de libvirt (virsh undefine). Marca la "
-                        "casilla si además quieres borrar su disco."
+                        "Se quitará de libvirt (virsh undefine) y se "
+                        "borrará su disco. Esta acción no se puede "
+                        "deshacer."
                     ),
                 )
                 img = vm_disk_path(vm) or f"/var/lib/libvirt/images/{vm}.qcow2"
-                check_disk = Gtk.CheckButton(
-                    label=f"Borrar también el disco:\n{img}"
-                    if os.path.exists(img)
-                    else "Borrar también el disco (no existe)"
-                )
-                check_disk.set_active(False)
-                if not os.path.exists(img):
-                    check_disk.set_sensitive(False)
-                check_disk.set_halign(Gtk.Align.START)
-                check_disk.set_margin_top(8)
-                check_disk.set_margin_bottom(8)
-                dlg.get_content_area().append(check_disk)
+                if os.path.exists(img):
+                    dlg.format_secondary_text(
+                        f"Se quitará de libvirt (virsh undefine) y se "
+                        f"borrará su disco:\n{img}\n"
+                        "Esta acción no se puede deshacer."
+                    )
 
-                def on_del_response(dialog, response, vm=vm, check=check_disk) -> None:
-                    borrar_disco = check.get_active()
+                def on_del_response(dialog, response, vm=vm) -> None:
                     dialog.destroy()
                     if response != Gtk.ResponseType.YES:
                         return
-                    ok, msg, cmd = vm_delete(vm, delete_disk=borrar_disco)
+                    ok, msg, cmd = vm_delete(vm, delete_disk=True)
                     self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
                     if ok:
                         self.load_vms()
