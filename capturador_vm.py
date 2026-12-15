@@ -845,6 +845,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             itr = self.store.append([str(vm["name"]), state, rec])
             if vm["name"] in selected:
                 self.tree.get_selection().select_iter(itr)
+        self.filter.refilter()
         if announce:
             uri = " ".join(virsh_prefix()[1:]) or "(URI por defecto)"
             self.log_msg(f"Cargadas {len(vms)} máquinas [{uri}]:")
