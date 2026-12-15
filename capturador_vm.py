@@ -593,19 +593,25 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     da.set_draw_func(draw_bg)
     overlay.set_child(da)
 
-    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-    vbox.set_margin_top(8)
-    vbox.set_margin_bottom(8)
-    vbox.set_margin_start(12)
-    vbox.set_margin_end(12)
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    vbox.set_margin_top(16)
+    vbox.set_margin_bottom(16)
+    vbox.set_margin_start(16)
+    vbox.set_margin_end(16)
     overlay.add_overlay(vbox)
 
+    # Tamaños en unidades Pango (1 punto = 1024): icono ~20 pt,
+    # texto ~14 pt en negrita, para botones bien visibles.
     icon_lbl = Gtk.Label()
-    icon_lbl.set_markup(f'<span foreground="#ffffff">{icon}\uFE0E</span>')
+    icon_lbl.set_markup(
+        f'<span foreground="#ffffff" font_size="20480">{icon}\uFE0E</span>'
+    )
     icon_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(icon_lbl)
     text_lbl = Gtk.Label()
-    text_lbl.set_markup(f'<span foreground="#ffffff"><b>{label}</b></span>')
+    text_lbl.set_markup(
+        f'<span foreground="#ffffff" font_size="14000"><b>{label}</b></span>'
+    )
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
 
