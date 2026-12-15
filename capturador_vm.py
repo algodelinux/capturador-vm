@@ -10,7 +10,10 @@ Diseño de la interfaz (siguiendo las GNOME HIG):
   * Barra de título: refrescar (izquierda) y, a la derecha,
     configuración (⚙) y creación de máquinas (➕).
   * Buscador para filtrar máquinas por nombre.
-  * Lista protagonista con nombre, estado e indicador ⏺ de grabación.
+  * Lista protagonista con nombre, estado (se distinguen los dominios
+    transitorios) e indicador ⏺ de grabación.
+  * Refresco automático de la lista cada pocos segundos, conservando
+    la selección actual.
   * Barra de acciones con botones grandes (icono + texto), en dos grupos:
     gestión de máquinas y captura/grabación.
   * Registro de operaciones plegable (oculto por defecto).
@@ -18,7 +21,8 @@ Diseño de la interfaz (siguiendo las GNOME HIG):
 Características:
   * Selección múltiple: toda acción se aplica a las VMs seleccionadas.
   * Iniciar / apagar / forzar apagado (con protección si hay grabación).
-  * Crear máquinas nuevas desde una ISO (virt-install).
+  * Crear máquinas nuevas desde una ISO (virt-install), con opción de
+    dominio transitorio (desaparece al apagarse).
   * Visor en directo SPICE/VNC con captura instantánea (Ctrl+S).
   * Capturas de pantalla (screendump → PNG) y grabación WebM (QEMU ≥ 7.1).
 
@@ -70,6 +74,9 @@ except (ValueError, ImportError):
 
 JOB_ID = "capturador-vm"
 
+# Intervalo del refresco automático de la lista de máquinas (segundos)
+AUTO_REFRESH_INTERVAL_S = 5
+
 
 # ----------------------------------------------------------------------------
 # Utilidades de sistema
@@ -87,9 +94,36 @@ def run_cmd(cmd: list[str]) -> tuple[int, str]:
         return 124, f"Tiempo de espera agotado: {' '.join(cmd)}"
 
 
-def list_vms() -> list[dict[str, str]]:
-    """Devuelve la lista de VMs con nombre y estado."""
-    code, out = run_cmd(["virsh", "list", "--all", "--name"])
+_virsh_prefix_cache: list[str] | None = None
+
+
+def virsh_prefix() -> list[str]:
+    """Prefijo de comando virsh con el URI de conexión adecuado.
+
+    Las máquinas se crean con qemu:///system (igual que virt-install), así
+    que la lista y las operaciones deben usar también qemu:///system;
+    si el usuario no tiene acceso a ese URI se usa el por defecto de virsh.
+    El resultado se cachea para no repetir la sonda en cada refresco.
+    """
+    global _virsh_prefix_cache
+    if _virsh_prefix_cache is None:
+        system = ["virsh", "--connect", "qemu:///system", "list", "--all", "--name"]
+        _virsh_prefix_cache = (
+            ["virsh", "--connect", "qemu:///system"]
+            if run_cmd(system)[0] == 0
+            else ["virsh"]
+        )
+    return _virsh_prefix_cache
+
+
+def list_vms() -> list[dict[str, object]]:
+    """Devuelve la lista de VMs con nombre, estado y persistencia.
+
+    Un dominio transitorio (persistent=no) solo existe mientras la VM
+    está en ejecución: al apagarse desaparece de la configuración de
+    libvirt. Un dominio persistente sigue definido aunque esté apagado.
+    """
+    code, out = run_cmd([*virsh_prefix(), "list", "--all", "--name"])
     if code != 0:
         return []
     vms = []
@@ -97,8 +131,17 @@ def list_vms() -> list[dict[str, str]]:
         name = name.strip()
         if not name:
             continue
-        _c, state = run_cmd(["virsh", "domstate", name])
-        vms.append({"name": name, "state": state or "desconocido"})
+        _c, state = run_cmd([*virsh_prefix(), "domstate", name])
+        persistent = True
+        _c, info = run_cmd([*virsh_prefix(), "dominfo", name])
+        for line in info.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip().lower() == "persistent":
+                persistent = value.strip().lower() == "yes"
+                break
+        vms.append(
+            {"name": name, "state": state or "desconocido", "persistent": persistent}
+        )
     return vms
 
 
@@ -132,7 +175,7 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     base = os.path.join(out_dir, f"captura-{vm}-{stamp}")
     ppm = base + ".ppm"
     png = base + ".png"
-    cmd = ["virsh", "qemu-monitor-command", vm, "--hmp", f"screendump {shlex.quote(ppm)}"]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--hmp", f"screendump {shlex.quote(ppm)}"]
     code, out = run_cmd(cmd)
     if code != 0:
         return False, f"[{vm}] Error en screendump: {out}", [shlex.join(cmd)]
@@ -151,7 +194,7 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
         f'"job-id": "{JOB_ID}", "format": "webm", '
         f'"filepath": "{webm}", "framerate": {fps}}}}}'
     )
-    cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--pretty", args]
     code, out = run_cmd(cmd)
     if code != 0 or '"error"' in out:
         return False, f"[{vm}] Error al iniciar grabación: {out}", ""
@@ -161,7 +204,7 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
 def record_stop(vm: str) -> tuple[bool, str]:
     """Detiene la grabación activa de una VM."""
     args = f'{{"execute": "record-stop", "arguments": {{"job-id": "{JOB_ID}"}}}}'
-    cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--pretty", args]
     code, out = run_cmd(cmd)
     if code != 0 or '"error"' in out:
         return False, f"[{vm}] Error al detener grabación: {out}"
@@ -170,7 +213,7 @@ def record_stop(vm: str) -> tuple[bool, str]:
 
 def vm_start(vm: str) -> tuple[bool, str, str]:
     """Arranca una VM apagada. Devuelve (ok, mensaje, comando)."""
-    cmd = ["virsh", "start", vm]
+    cmd = [*virsh_prefix(), "start", vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
@@ -181,7 +224,7 @@ def vm_start(vm: str) -> tuple[bool, str, str]:
 def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
     """Apaga una VM de forma limpia (ACPI) o forzada. Devuelve (ok, mensaje, comando)."""
     accion = "destroy" if force else "shutdown"
-    cmd = ["virsh", accion, vm]
+    cmd = [*virsh_prefix(), accion, vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
@@ -192,12 +235,16 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
 
 
 def vm_create(
-    name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int
+    name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int, transient: bool = False
 ) -> tuple[bool, str, str]:
     """Crea una VM con virt-install y arranca su instalación.
+
+    Si transient es True, el dominio se crea como transitorio: no queda
+    definido de forma permanente en libvirt y desaparece al apagarse
+    (el disco virtual sí se conserva).
     Devuelve (ok, mensaje, comando)."""
     # Validación previa: ¿existe ya una máquina con ese nombre?
-    code, _out = run_cmd(["virsh", "domid", name])
+    code, _out = run_cmd([*virsh_prefix(), "domid", name])
     if code == 0:
         return (
             False,
@@ -215,6 +262,7 @@ def vm_create(
             "intento anterior). Bórralo con: rm " + img,
             f"ls -l {img}",
         )
+    transient_args = ["--transient"] if transient else []
     cmd = [
         "virt-install",
         "--connect", "qemu:///system",
@@ -225,6 +273,7 @@ def vm_create(
         "--disk", f"path={img},size={disk_gb},format=qcow2",
         "--graphics", "spice",
         "--osinfo", "detect=on,require=off",
+        *transient_args,
         "--noautoconsole",
     ]
     code, out = run_cmd(cmd)
@@ -237,18 +286,20 @@ def vm_create(
             "--vcpus", str(vcpus), "--cdrom", iso,
             "--disk", f"path={img},size={disk_gb},format=qcow2",
             "--graphics", "spice", "--os-variant", "generic",
+            *transient_args,
             "--noautoconsole",
         ]
         code, out = run_cmd(cmd)
         cmd_str = " ".join(shlex.quote(c) for c in cmd)
         if code != 0:
             return False, f"[{name}] Error al crear la VM: {out}", cmd_str
-    return True, f"[{name}] VM creada e instalación arrancada.", cmd_str
+    note = " (dominio transitorio: desaparecerá al apagarse)" if transient else ""
+    return True, f"[{name}] VM creada e instalación arrancada.{note}", cmd_str
 
 
 def vm_display_uri(vm: str) -> str | None:
     """URI de la pantalla de la VM (spice://... o vnc://...)."""
-    code, out = run_cmd(["virsh", "domdisplay", vm])
+    code, out = run_cmd([*virsh_prefix(), "domdisplay", vm])
     if code == 0 and out.strip():
         return out.strip().splitlines()[0]
     return None
@@ -270,7 +321,9 @@ class VMPreviewWindow(Gtk.Window):
         self.main_win = main_win
 
         header = Gtk.HeaderBar()
-        btn_shot = Gtk.Button(label="📸 Capturar ahora")
+        btn_shot = Gtk.Button(
+            icon_name="camera-photo-symbolic", label="Capturar ahora"
+        )
         btn_shot.set_tooltip_text("Capturar el fotograma actual (Ctrl+S)")
         btn_shot.connect("clicked", self.on_capture)
         header.pack_end(btn_shot)
@@ -442,6 +495,18 @@ class NewVMDialog(Gtk.Dialog):
         )
         grid.attach(self.spin_cpu, 1, 4, 1, 1)
 
+        # Dominio transitorio
+        self.chk_transient = Gtk.CheckButton(
+            label="Máquina transitoria (desaparece al apagarse)"
+        )
+        self.chk_transient.set_tooltip_text(
+            "Si está marcada, la máquina se crea como dominio transitorio "
+            "de libvirt (--transient): no queda definida de forma "
+            "permanente y desaparece al apagarse. El disco virtual "
+            "sí se conserva en /var/lib/libvirt/images/."
+        )
+        grid.attach(self.chk_transient, 1, 5, 1, 1)
+
         self.connect("response", self.on_response)
 
     def on_pick_iso(self, _btn: Gtk.Button) -> None:
@@ -484,6 +549,7 @@ class NewVMDialog(Gtk.Dialog):
             self.spin_ram.get_value_as_int(),
             self.spin_disk.get_value_as_int(),
             self.spin_cpu.get_value_as_int(),
+            transient=self.chk_transient.get_active(),
         )
         self.on_created(("✔ " if ok else "✖ ") + msg + "\n    $ " + cmd)
         if ok:
@@ -495,7 +561,12 @@ class NewVMDialog(Gtk.Dialog):
 # Interfaz gráfica
 # ----------------------------------------------------------------------------
 def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
-    """Botón grande y claro: icono encima y texto debajo (estilo GNOME)."""
+    """Botón grande y claro: icono del tema encima y texto debajo (estilo GNOME).
+
+    Se usa Gtk.Image con nombre de icono del tema en lugar de un emoji:
+    los emoji (👁, ⏺…) dependen de las fuentes instaladas y pueden
+    mostrarse en blanco.
+    """
     btn = Gtk.Button()
     btn.set_tooltip_text(tooltip)
     btn.connect("clicked", cb)
@@ -504,9 +575,10 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb) -> Gtk.Button:
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
-    icon_lbl = Gtk.Label(label=icon)
-    icon_lbl.set_halign(Gtk.Align.CENTER)
-    vbox.append(icon_lbl)
+    icon_img = Gtk.Image.new_from_icon_name(icon)
+    icon_img.set_pixel_size(32)
+    icon_img.set_halign(Gtk.Align.CENTER)
+    vbox.append(icon_img)
     text_lbl = Gtk.Label(label=label)
     text_lbl.set_halign(Gtk.Align.CENTER)
     vbox.append(text_lbl)
@@ -518,7 +590,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app)
         self.set_title("Capturador VM")
-        self.set_default_size(900, 640)
+        self.set_default_size(720, 640)
 
         self.recordings: dict[str, str] = {}  # vm -> archivo webm activo
         self.previews: list[Gtk.Window] = []  # ventanas de vista previa abiertas
@@ -603,64 +675,68 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.tree.set_has_tooltip(True)
         self.tree.connect("query-tooltip", self.on_tree_tooltip)
 
-        # ---- Barra de acciones ----
+        # ---- Barra de acciones en dos filas (ventana menos ancha) ----
         actions_frame = Gtk.Frame()
         box.append(actions_frame)
 
-        actions = Gtk.Box(spacing=6, homogeneous=True)
-        actions.set_margin_top(10)
-        actions.set_margin_bottom(10)
-        actions.set_margin_start(10)
-        actions.set_margin_end(10)
-        actions_frame.set_child(actions)
+        actions_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        actions_vbox.set_margin_top(10)
+        actions_vbox.set_margin_bottom(10)
+        actions_vbox.set_margin_start(10)
+        actions_vbox.set_margin_end(10)
+        actions_frame.set_child(actions_vbox)
 
-        # Grupo 1: gestión de máquinas
+        # Fila 1: gestión de máquinas
+        row_manage = Gtk.Box(spacing=6, homogeneous=True)
+        actions_vbox.append(row_manage)
+
         self.btn_start = make_vbutton(
-            "▶", "Iniciar", "Arrancar las máquinas seleccionadas",
+            "media-playback-start-symbolic", "Iniciar", "Arrancar las máquinas seleccionadas",
             lambda *_: self.on_action("vm_start"))
         self.btn_start.get_style_context().add_class("suggested-action")
-        actions.append(self.btn_start)
+        row_manage.append(self.btn_start)
 
         self.btn_shutdown = make_vbutton(
-            "⏻", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
+            "system-shutdown-symbolic", "Apagar", "Apagado limpio (ACPI) de las seleccionadas",
             lambda *_: self.on_action("vm_shutdown"))
-        actions.append(self.btn_shutdown)
+        row_manage.append(self.btn_shutdown)
 
         self.btn_force = make_vbutton(
-            "⏻", "Forzar apagado", "Apagado inmediato, solo si no responde",
+            "process-stop-symbolic", "Forzar apagado", "Apagado inmediato, solo si no responde",
             lambda *_: self.on_action("vm_force"))
         self.btn_force.get_style_context().add_class("destructive-action")
-        actions.append(self.btn_force)
+        row_manage.append(self.btn_force)
 
-        # Separador entre grupos
-        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        actions.append(sep)
+        actions_vbox.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        # Grupo 2: captura y grabación
+        # Fila 2: captura y grabación
+        row_capture = Gtk.Box(spacing=6, homogeneous=True)
+        actions_vbox.append(row_capture)
+
         self.btn_view = make_vbutton(
-            "👁", "Ver pantalla", "Ver la pantalla de la máquina en directo",
+            "video-display-symbolic", "Ver pantalla", "Ver la pantalla de la máquina en directo",
             lambda *_: self.on_action("preview"))
-        actions.append(self.btn_view)
+        row_capture.append(self.btn_view)
 
         self.btn_shot = make_vbutton(
-            "📸", "Capturar", "Guardar una captura PNG de las seleccionadas",
+            "camera-photo-symbolic", "Capturar", "Guardar una captura PNG de las seleccionadas",
             lambda *_: self.on_action("shot"))
-        actions.append(self.btn_shot)
+        row_capture.append(self.btn_shot)
 
         self.btn_rec = make_vbutton(
-            "⏺", "Grabar", "Iniciar la grabación de vídeo (WebM)",
+            "media-record-symbolic", "Grabar", "Iniciar la grabación de vídeo (WebM)",
             lambda *_: self.on_action("rec_start"))
-        actions.append(self.btn_rec)
+        row_capture.append(self.btn_rec)
 
         self.btn_stop = make_vbutton(
-            "⏹", "Detener", "Detener las grabaciones en curso",
+            "media-playback-stop-symbolic", "Detener", "Detener las grabaciones en curso",
             lambda *_: self.on_action("rec_stop"))
-        actions.append(self.btn_stop)
+        row_capture.append(self.btn_stop)
 
         self.btn_copy = make_vbutton(
-            "📋", "Comandos", "Mostrar los comandos virsh equivalentes",
+            "utilities-terminal-symbolic", "Comandos", "Mostrar los comandos virsh equivalentes",
             lambda *_: self.on_action("dry_run"))
-        actions.append(self.btn_copy)
+        row_capture.append(self.btn_copy)
 
         # ---- Registro plegable ----
         self.expander = Gtk.Expander(label="Registro de operaciones")
@@ -685,6 +761,24 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         self.load_vms()
 
+        # Refresco automático de la lista, conservando la selección
+        self.refresh_source: int | None = GLib.timeout_add_seconds(
+            AUTO_REFRESH_INTERVAL_S, self.on_auto_refresh
+        )
+        self.connect("close-request", self.on_close_request)
+
+    # ------------------------------------------------------------------
+    def on_auto_refresh(self) -> bool:
+        """Temporizador: recarga la lista sin Selección ni avisos en el registro."""
+        self.load_vms(announce=False)
+        return True  # GLib.Source.CONTINUE: el temporizador sigue activo
+
+    def on_close_request(self, *_args) -> bool:
+        if getattr(self, "refresh_source", None) is not None:
+            GLib.source_remove(self.refresh_source)
+            self.refresh_source = None
+        return False  # permite el cierre normal de la ventana
+
     # ------------------------------------------------------------------
     def on_tree_tooltip(self, _tree, x, y, keyboard, tooltip) -> bool:
         """Muestra un tooltip con el estado de la máquina bajo el cursor."""
@@ -702,7 +796,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         rec = model.get_value(itr, 2)
         texto = f"{name} — {state}"
         if rec:
-            texto += "\n⏺ Grabación de vídeo en curso"
+            texto += "\n● Grabación de vídeo en curso"
         tooltip.set_text(texto)
         return True
 
@@ -727,29 +821,49 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             self.expander.set_expanded(True)
 
     # ------------------------------------------------------------------
-    def load_vms(self) -> None:
+    def load_vms(self, announce: bool = True) -> None:
+        """Recarga la lista de VMs conservando la selección actual.
+
+        Con announce=False (refresco automático) no escribe en el registro.
+        """
+        selected = set(self.selected_vms())
         self.store.clear()
         vms = list_vms()
         if not vms:
-            self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
+            if announce:
+                cmd = shlex.join([*virsh_prefix(), "list", "--all", "--name"])
+                self.log_msg(
+                    "No se encontraron VMs con: $ " + cmd + "\n"
+                    "¿Está libvirtd en marcha? (systemctl status libvirtd)"
+                )
             return
         for vm in vms:
-            rec = "⏺" if vm["name"] in self.recordings else ""
-            self.store.append([vm["name"], vm["state"], rec])
-        self.log_msg(f"Cargadas {len(vms)} máquinas.")
-        if not qemu_supports_record():
-            ver = qemu_version() or "?"
-            self.log_msg(
-                f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
-                "Las capturas de pantalla sí funcionan."
-            )
+            rec = "●" if vm["name"] in self.recordings else ""
+            state = str(vm["state"])
+            if vm.get("persistent") is False:
+                state += " · transitorio"
+            itr = self.store.append([str(vm["name"]), state, rec])
+            if vm["name"] in selected:
+                self.tree.get_selection().select_iter(itr)
+        self.filter.refilter()
+        if announce:
+            uri = " ".join(virsh_prefix()[1:]) or "(URI por defecto)"
+            self.log_msg(f"Cargadas {len(vms)} máquinas [{uri}]:")
+            for vm in vms:
+                self.log_msg(f"    • {vm['name']} — {vm['state']}")
+            if not qemu_supports_record():
+                ver = qemu_version() or "?"
+                self.log_msg(
+                    f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
+                    "Las capturas de pantalla sí funcionan."
+                )
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
         """Actualiza el indicador ⏺ de una VM en la lista."""
         for row in self.store:
             if row[0] == vm:
-                row[2] = "⏺" if recording else ""
+                row[2] = "●" if recording else ""
 
     # ------------------------------------------------------------------
     def selected_vms(self) -> list[str]:
