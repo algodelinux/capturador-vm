@@ -10,7 +10,10 @@ Diseño de la interfaz (siguiendo las GNOME HIG):
   * Barra de título: refrescar (izquierda) y, a la derecha,
     configuración (⚙) y creación de máquinas (➕).
   * Buscador para filtrar máquinas por nombre.
-  * Lista protagonista con nombre, estado e indicador ⏺ de grabación.
+  * Lista protagonista con nombre, estado (se distinguen los dominios
+    transitorios) e indicador ⏺ de grabación.
+  * Refresco automático de la lista cada pocos segundos, conservando
+    la selección actual.
   * Barra de acciones con botones grandes (icono + texto), en dos grupos:
     gestión de máquinas y captura/grabación.
   * Registro de operaciones plegable (oculto por defecto).
@@ -18,7 +21,8 @@ Diseño de la interfaz (siguiendo las GNOME HIG):
 Características:
   * Selección múltiple: toda acción se aplica a las VMs seleccionadas.
   * Iniciar / apagar / forzar apagado (con protección si hay grabación).
-  * Crear máquinas nuevas desde una ISO (virt-install).
+  * Crear máquinas nuevas desde una ISO (virt-install), con opción de
+    dominio transitorio (desaparece al apagarse).
   * Visor en directo SPICE/VNC con captura instantánea (Ctrl+S).
   * Capturas de pantalla (screendump → PNG) y grabación WebM (QEMU ≥ 7.1).
 
@@ -70,6 +74,9 @@ except (ValueError, ImportError):
 
 JOB_ID = "capturador-vm"
 
+# Intervalo del refresco automático de la lista de máquinas (segundos)
+AUTO_REFRESH_INTERVAL_S = 5
+
 
 # ----------------------------------------------------------------------------
 # Utilidades de sistema
@@ -87,8 +94,13 @@ def run_cmd(cmd: list[str]) -> tuple[int, str]:
         return 124, f"Tiempo de espera agotado: {' '.join(cmd)}"
 
 
-def list_vms() -> list[dict[str, str]]:
-    """Devuelve la lista de VMs con nombre y estado."""
+def list_vms() -> list[dict[str, object]]:
+    """Devuelve la lista de VMs con nombre, estado y persistencia.
+
+    Un dominio transitorio (persistent=no) solo existe mientras la VM
+    está en ejecución: al apagarse desaparece de la configuración de
+    libvirt. Un dominio persistente sigue definido aunque esté apagado.
+    """
     code, out = run_cmd(["virsh", "list", "--all", "--name"])
     if code != 0:
         return []
@@ -98,7 +110,16 @@ def list_vms() -> list[dict[str, str]]:
         if not name:
             continue
         _c, state = run_cmd(["virsh", "domstate", name])
-        vms.append({"name": name, "state": state or "desconocido"})
+        persistent = True
+        _c, info = run_cmd(["virsh", "dominfo", name])
+        for line in info.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip().lower() == "persistent":
+                persistent = value.strip().lower() == "yes"
+                break
+        vms.append(
+            {"name": name, "state": state or "desconocido", "persistent": persistent}
+        )
     return vms
 
 
@@ -192,9 +213,13 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
 
 
 def vm_create(
-    name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int
+    name: str, iso: str, ram_mb: int, disk_gb: int, vcpus: int, transient: bool = False
 ) -> tuple[bool, str, str]:
     """Crea una VM con virt-install y arranca su instalación.
+
+    Si transient es True, el dominio se crea como transitorio: no queda
+    definido de forma permanente en libvirt y desaparece al apagarse
+    (el disco virtual sí se conserva).
     Devuelve (ok, mensaje, comando)."""
     # Validación previa: ¿existe ya una máquina con ese nombre?
     code, _out = run_cmd(["virsh", "domid", name])
@@ -215,6 +240,7 @@ def vm_create(
             "intento anterior). Bórralo con: rm " + img,
             f"ls -l {img}",
         )
+    transient_args = ["--transient"] if transient else []
     cmd = [
         "virt-install",
         "--connect", "qemu:///system",
@@ -225,6 +251,7 @@ def vm_create(
         "--disk", f"path={img},size={disk_gb},format=qcow2",
         "--graphics", "spice",
         "--osinfo", "detect=on,require=off",
+        *transient_args,
         "--noautoconsole",
     ]
     code, out = run_cmd(cmd)
@@ -237,13 +264,15 @@ def vm_create(
             "--vcpus", str(vcpus), "--cdrom", iso,
             "--disk", f"path={img},size={disk_gb},format=qcow2",
             "--graphics", "spice", "--os-variant", "generic",
+            *transient_args,
             "--noautoconsole",
         ]
         code, out = run_cmd(cmd)
         cmd_str = " ".join(shlex.quote(c) for c in cmd)
         if code != 0:
             return False, f"[{name}] Error al crear la VM: {out}", cmd_str
-    return True, f"[{name}] VM creada e instalación arrancada.", cmd_str
+    note = " (dominio transitorio: desaparecerá al apagarse)" if transient else ""
+    return True, f"[{name}] VM creada e instalación arrancada.{note}", cmd_str
 
 
 def vm_display_uri(vm: str) -> str | None:
@@ -442,6 +471,18 @@ class NewVMDialog(Gtk.Dialog):
         )
         grid.attach(self.spin_cpu, 1, 4, 1, 1)
 
+        # Dominio transitorio
+        self.chk_transient = Gtk.CheckButton(
+            label="Máquina transitoria (desaparece al apagarse)"
+        )
+        self.chk_transient.set_tooltip_text(
+            "Si está marcada, la máquina se crea como dominio transitorio "
+            "de libvirt (--transient): no queda definida de forma "
+            "permanente y desaparece al apagarse. El disco virtual "
+            "sí se conserva en /var/lib/libvirt/images/."
+        )
+        grid.attach(self.chk_transient, 1, 5, 1, 1)
+
         self.connect("response", self.on_response)
 
     def on_pick_iso(self, _btn: Gtk.Button) -> None:
@@ -484,6 +525,7 @@ class NewVMDialog(Gtk.Dialog):
             self.spin_ram.get_value_as_int(),
             self.spin_disk.get_value_as_int(),
             self.spin_cpu.get_value_as_int(),
+            transient=self.chk_transient.get_active(),
         )
         self.on_created(("✔ " if ok else "✖ ") + msg + "\n    $ " + cmd)
         if ok:
@@ -685,6 +727,24 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         self.load_vms()
 
+        # Refresco automático de la lista, conservando la selección
+        self.refresh_source: int | None = GLib.timeout_add_seconds(
+            AUTO_REFRESH_INTERVAL_S, self.on_auto_refresh
+        )
+        self.connect("close-request", self.on_close_request)
+
+    # ------------------------------------------------------------------
+    def on_auto_refresh(self) -> bool:
+        """Temporizador: recarga la lista sin Selección ni avisos en el registro."""
+        self.load_vms(announce=False)
+        return True  # GLib.Source.CONTINUE: el temporizador sigue activo
+
+    def on_close_request(self, *_args) -> bool:
+        if getattr(self, "refresh_source", None) is not None:
+            GLib.source_remove(self.refresh_source)
+            self.refresh_source = None
+        return False  # permite el cierre normal de la ventana
+
     # ------------------------------------------------------------------
     def on_tree_tooltip(self, _tree, x, y, keyboard, tooltip) -> bool:
         """Muestra un tooltip con el estado de la máquina bajo el cursor."""
@@ -727,22 +787,34 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             self.expander.set_expanded(True)
 
     # ------------------------------------------------------------------
-    def load_vms(self) -> None:
+    def load_vms(self, announce: bool = True) -> None:
+        """Recarga la lista de VMs conservando la selección actual.
+
+        Con announce=False (refresco automático) no escribe en el registro.
+        """
+        selected = set(self.selected_vms())
         self.store.clear()
         vms = list_vms()
         if not vms:
-            self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
+            if announce:
+                self.log_msg("No se encontraron VMs. ¿Está libvirtd en marcha? (systemctl status libvirtd)")
             return
         for vm in vms:
             rec = "⏺" if vm["name"] in self.recordings else ""
-            self.store.append([vm["name"], vm["state"], rec])
-        self.log_msg(f"Cargadas {len(vms)} máquinas.")
-        if not qemu_supports_record():
-            ver = qemu_version() or "?"
-            self.log_msg(
-                f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
-                "Las capturas de pantalla sí funcionan."
-            )
+            state = str(vm["state"])
+            if vm.get("persistent") is False:
+                state += " · transitorio"
+            itr = self.store.append([str(vm["name"]), state, rec])
+            if vm["name"] in selected:
+                self.tree.get_selection().select_iter(itr)
+        if announce:
+            self.log_msg(f"Cargadas {len(vms)} máquinas.")
+            if not qemu_supports_record():
+                ver = qemu_version() or "?"
+                self.log_msg(
+                    f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
+                    "Las capturas de pantalla sí funcionan."
+                )
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
