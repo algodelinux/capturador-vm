@@ -544,25 +544,43 @@ class VncClient:
     def stop(self) -> None:
         with self._lock:
             self._open = False
-            try:
-                if self.sock:
-                    self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            self._close()
+
+    def _close(self) -> None:
+        """Cierra el socket SIEMPRE: si queda abierto retiene la única
+        plaza de cliente que admite el VNC de QEMU (backlog 1) y las
+        conexiones siguientes se quedan esperando para siempre."""
+        try:
+            if self.sock:
+                self.sock.shutdown(socket.SHUT_RDWR)
+                self.sock.close()
+        except OSError:
+            pass
+        self.sock = None
+
+    def _fail(self, msg: str) -> None:
+        with self._lock:
+            self._open = False
+            self._close()
+        self.on_error(msg)
 
     def _send(self, data: bytes) -> None:
+        ok = True
         with self._lock:
-            if not self._open:
+            if not self._open or not self.sock:
                 return
             try:
                 self.sock.sendall(data)
             except OSError:
-                self._open = False
-                self.on_error("se perdió la conexión con la máquina")
+                ok = False
+        if not ok:
+            self._fail("se perdió la conexión con la máquina")
 
     def _recv(self, n: int) -> bytes:
         data = b""
         while len(data) < n:
+            if not self.sock:
+                raise ConnectionError("la conexión está cerrada")
             chunk = self.sock.recv(n - len(data))
             if not chunk:
                 raise ConnectionError("el servidor cerró la conexión")
@@ -574,8 +592,7 @@ class VncClient:
         try:
             self._run()
         except Exception as exc:  # noqa: BLE001
-            self._open = False
-            self.on_error(str(exc))
+            self._fail(str(exc))
 
     def _run(self) -> None:
         destino = f"{self.host}:{self.port}"
@@ -596,6 +613,10 @@ class VncClient:
                 "grabación VNC activa u otro visor conectado, ciérralo: "
                 "QEMU solo admite un cliente VNC a la vez"
             )
+        # create_connection deja el timeout de 5 s pegado al socket: fuera,
+        # para que las lecturas del protocolo sean bloqueantes y no revienten
+        # a los 5 segundos por un servidor simplemente lento en saludar.
+        self.sock.settimeout(None)
         self._recv(12)                       # versión RFB del servidor
         self.sock.sendall(b"RFB 003.008\n")   # la nuestra
         n = self._recv(1)[0]                  # tipos de seguridad ofrecidos
