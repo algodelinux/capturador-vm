@@ -24,7 +24,7 @@ Características:
 
 Requisitos (Debian/Ubuntu):
     sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-libadwaita-1 \
-                     libvirt-clients virtinst imagemagick virt-viewer
+                     libvirt-clients virtinst imagemagick virt-viewer ffmpeg
 
 Uso:
     python3 capturador_vm.py
@@ -37,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
@@ -123,13 +124,13 @@ def qemu_version() -> str | None:
 
 
 def qemu_supports_record() -> bool:
-    """True si QEMU >= 7.1 (soporta record-start/record-stop)."""
+    """True si QEMU >= 9.1 (soporta record-start/record-stop)."""
     ver = qemu_version()
     if not ver:
         return False
     try:
         major, minor = ver.split(".")[:2]
-        return (int(major), int(minor)) >= (7, 1)
+        return (int(major), int(minor)) >= (9, 1)
     except ValueError:
         return False
 
@@ -183,30 +184,72 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     return True, f"[{vm}] Captura guardada (PPM): {ppm}", cmds
 
 
-def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
-    """Inicia la grabación de una VM. Devuelve (ok, mensaje, archivo)."""
+def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
+    """Inicia la grabación de una VM. Devuelve (ok, mensaje, webm, modo).
+
+    modos:
+      - "qmp": grabación nativa de QEMU 9.1+ (record-start).
+      - "frames": plan B para QEMUs sin record-start: la app captura
+        fotogramas con "virsh screenshot" y luego los monta con ffmpeg.
+    """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     webm = os.path.join(out_dir, f"grabacion-{vm}-{stamp}.webm")
-    args = (
-        '{"execute": "record-start", "arguments": {'
-        f'"job-id": "{JOB_ID}", "format": "webm", '
-        f'"filepath": "{webm}", "framerate": {fps}}}}}'
+
+    # 1) Grabación nativa de QEMU, si está disponible
+    if qemu_supports_record():
+        args = (
+            '{"execute": "record-start", "arguments": {'
+            f'"job-id": "{JOB_ID}", "format": "webm", '
+            f'"filepath": "{webm}", "framerate": {fps}}}}}'
+        )
+        cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
+        code, out = run_cmd(cmd)
+        if code == 0 and '"error"' not in out:
+            return True, f"[{vm}] Grabando → {webm}", webm, "qmp"
+
+    # 2) Plan B: fotogramas periódicos montados con ffmpeg
+    if shutil.which("ffmpeg") is None:
+        return (
+            False,
+            f"[{vm}] Este QEMU no soporta grabación nativa (se necesita "
+            "QEMU 9.1+) y falta ffmpeg para el método alternativo. "
+            "Instálalo con: sudo apt install ffmpeg",
+            "",
+            "",
+        )
+    return (
+        True,
+        f"[{vm}] Grabando por fotogramas ({fps} fps) → {webm}",
+        webm,
+        "frames",
     )
-    cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
-    code, out = run_cmd(cmd)
-    if code != 0 or '"error"' in out:
-        return False, f"[{vm}] Error al iniciar grabación: {out}", ""
-    return True, f"[{vm}] Grabando → {webm}", webm
 
 
 def record_stop(vm: str) -> tuple[bool, str]:
-    """Detiene la grabación activa de una VM."""
+    """Detiene la grabación activa de una VM (modo QMP)."""
     args = f'{{"execute": "record-stop", "arguments": {{"job-id": "{JOB_ID}"}}}}'
     cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
     code, out = run_cmd(cmd)
     if code != 0 or '"error"' in out:
         return False, f"[{vm}] Error al detener grabación: {out}"
     return True, f"[{vm}] Grabación detenida y guardada."
+
+
+def record_assemble(rec: dict) -> tuple[bool, str]:
+    """Monta el WebM a partir de los fotogramas capturados (modo frames)."""
+    frames = os.path.join(rec["dir"], "frame-%04d.png")
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", str(rec["fps"]),
+        "-i", frames,
+        "-c:v", "libvpx", "-b:v", "1M", "-pix_fmt", "yuv420p",
+        rec["webm"],
+    ]
+    code, out = run_cmd(cmd)
+    shutil.rmtree(rec["dir"], ignore_errors=True)
+    if code != 0:
+        return False, f"Error al montar el vídeo con ffmpeg: {out}"
+    return True, f"Grabación montada y guardada: {rec['webm']}"
 
 
 def vm_start(vm: str) -> tuple[bool, str, str]:
@@ -879,10 +922,17 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.log_msg(f"Cargadas {len(self.all_vms)} máquinas.")
         if not qemu_supports_record():
             ver = qemu_version() or "?"
-            self.log_msg(
-                f"Aviso: QEMU {ver} no soporta grabación de vídeo (se necesita 7.1+). "
-                "Las capturas de pantalla sí funcionan."
-            )
+            if shutil.which("ffmpeg"):
+                self.log_msg(
+                    f"Aviso: QEMU {ver} no soporta grabación nativa (se "
+                    "necesita 9.1+); se grabará por fotogramas con ffmpeg."
+                )
+            else:
+                self.log_msg(
+                    f"Aviso: QEMU {ver} no soporta grabación nativa (se "
+                    "necesita 9.1+) y falta ffmpeg: la grabación de vídeo no "
+                    "estará disponible (sudo apt install ffmpeg)."
+                )
 
     # ------------------------------------------------------------------
     def refresh_states(self) -> None:
@@ -905,6 +955,17 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         """Refresco único retardado: el apagado ACPI tarda unos segundos."""
         self.refresh_states()
         return GLib.SOURCE_REMOVE
+
+    def _capture_frame(self, vm: str) -> bool:
+        """Un fotograma de la grabación en modo frames: se llama con la
+        frecuencia de fps mientras la grabación esté activa."""
+        rec = self.recordings.get(vm)
+        if not rec or rec["mode"] != "frames":
+            return GLib.SOURCE_REMOVE
+        rec["frames"] += 1
+        png = os.path.join(rec["dir"], f"frame-{rec['frames']:04d}.png")
+        run_cmd(["virsh", "screenshot", vm, png])
+        return GLib.SOURCE_CONTINUE
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
@@ -999,16 +1060,32 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 for c in cmds:
                     self.log_msg("    $ " + c)
             elif action == "rec_start":
-                ok, msg, path = record_start(vm, self.out_dir, fps)
+                ok, msg, path, mode = record_start(vm, self.out_dir, fps)
                 self.log_msg(("✔ " if ok else "✖ ") + msg)
-                if ok:
-                    self.recordings[vm] = path
-                    self.set_rec_indicator(vm, True)
+                if not ok:
+                    continue
+                rec: dict = {"webm": path, "mode": mode, "fps": fps}
+                if mode == "frames":
+                    rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
+                    rec["frames"] = 0
+                    rec["timer"] = GLib.timeout_add(
+                        max(1, int(1000 / fps)), self._capture_frame, vm
+                    )
+                self.recordings[vm] = rec
+                self.set_rec_indicator(vm, True)
             elif action == "rec_stop":
-                ok, msg = record_stop(vm)
-                self.log_msg(("✔ " if ok else "✖ ") + msg)
-                self.recordings.pop(vm, None)
+                rec = self.recordings.pop(vm, None)
                 self.set_rec_indicator(vm, False)
+                if rec is None:
+                    # no consta grabación de la app: probar QMP por si acaso
+                    ok, msg = record_stop(vm)
+                elif rec["mode"] == "qmp":
+                    ok, msg = record_stop(vm)
+                else:
+                    GLib.source_remove(rec["timer"])
+                    self.log_msg(f"— [{vm}] Montando el vídeo ({rec['frames']} fotogramas)…")
+                    ok, msg = record_assemble(rec)
+                self.log_msg(("✔ " if ok else "✖ ") + msg)
             elif action == "preview":
                 uri = vm_display_uri(vm)
                 if not uri:
