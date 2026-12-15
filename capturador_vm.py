@@ -316,8 +316,9 @@ def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
 
 def vm_disk_path(vm: str) -> str | None:
     """Ruta real del disco qcow2 de una VM (primera imagen encontrada),
-    consultada a libvirt en vez de suponer la carpeta por defecto."""
-    _c, out = run_cmd(["virsh", "domblkdisk", vm])
+    consultada a libvirt con domblklist en vez de suponer la carpeta
+    por defecto (GNOME Boxes, por ejemplo, usa otra ubicación)."""
+    _c, out = run_cmd(["virsh", "domblklist", vm])
     for line in out.splitlines():
         partes = line.split()
         if len(partes) >= 2 and partes[1].endswith(".qcow2"):
@@ -367,12 +368,14 @@ def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
     else:
         msg = f"[{vm}] Máquina eliminada de libvirt."
 
-    # 3) Borrado opcional del disco: pertenece a root/libvirt-qemu, así
-    #    que se usa la API de libvirt (virsh vol-delete), que sí tiene
-    #    permisos; un "rm" desde la aplicación fallaría.
+    # 3) Borrado opcional del disco: puede pertenecer a root/libvirt-qemu
+    #    (se borra con la API de libvirt, que sí tiene permisos) o estar
+    #    en el hogar del usuario, p. ej. los de GNOME Boxes (ahí rm basta).
     if delete_disk:
         if os.path.exists(disco):
             code, out = run_cmd(["virsh", "vol-delete", disco])
+            if code != 0:
+                code, out = run_cmd(["rm", "-f", disco])
             if code == 0:
                 msg += f" Disco borrado: {disco}"
                 cmd_str += f" ; virsh vol-delete {shlex.quote(disco)}"
