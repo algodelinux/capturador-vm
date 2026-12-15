@@ -578,31 +578,8 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     overlay = Gtk.Overlay()
     color = hex_to_rgba(bg)
 
-    # El contenido (icono + texto) es el hijo principal y por tanto el
-    # que define el tamaño del botón; el fondo de color se dibuja encima
-    # como hijo superpuesto que ignora el ratón (can_target = False).
-    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    vbox.set_margin_top(16)
-    vbox.set_margin_bottom(16)
-    vbox.set_margin_start(16)
-    vbox.set_margin_end(16)
-    overlay.set_child(vbox)
-
-    # Tamaños en unidades Pango (1 punto = 1024): icono ~20 pt,
-    # texto ~14 pt en negrita, para botones bien visibles.
-    icon_lbl = Gtk.Label()
-    icon_lbl.set_markup(
-        f'<span foreground="#ffffff" font_size="20480">{icon}\uFE0E</span>'
-    )
-    icon_lbl.set_halign(Gtk.Align.CENTER)
-    vbox.append(icon_lbl)
-    text_lbl = Gtk.Label()
-    text_lbl.set_markup(
-        f'<span foreground="#ffffff" font_size="14000"><b>{label}</b></span>'
-    )
-    text_lbl.set_halign(Gtk.Align.CENTER)
-    vbox.append(text_lbl)
-
+    # Fondo de color: es el contenido principal del botón y marca su
+    # tamaño mínimo; se expande para llenar el botón completo.
     def draw_bg(_da, snap, width, height) -> None:
         # GTK moderno pasa un Gdk.Snapshot; PyGObject antiguo pasa un
         # cairo.Context. Se pinta el fondo de color con lo que llegue.
@@ -618,8 +595,29 @@ def make_vbutton(icon: str, label: str, tooltip: str, cb, bg: str) -> Gtk.Button
     da.set_draw_func(draw_bg)
     da.set_hexpand(True)
     da.set_vexpand(True)
-    da.set_can_target(False)  # deja pasar el clic al botón
-    overlay.add_overlay(da)
+    da.set_size_request(150, 90)
+    overlay.set_child(da)
+
+    # Contenido encima del fondo: icono y texto en blanco, centrados.
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    vbox.set_hexpand(True)
+    vbox.set_valign(Gtk.Align.CENTER)
+    overlay.add_overlay(vbox)
+
+    # Tamaños en unidades Pango (1 punto = 1024): icono ~18 pt,
+    # texto ~13 pt en negrita, para botones bien visibles.
+    icon_lbl = Gtk.Label()
+    icon_lbl.set_markup(
+        f'<span foreground="#ffffff" font_size="18432">{icon}\uFE0E</span>'
+    )
+    icon_lbl.set_halign(Gtk.Align.CENTER)
+    vbox.append(icon_lbl)
+    text_lbl = Gtk.Label()
+    text_lbl.set_markup(
+        f'<span foreground="#ffffff" font_size="13312"><b>{label}</b></span>'
+    )
+    text_lbl.set_halign(Gtk.Align.CENTER)
+    vbox.append(text_lbl)
 
     btn.set_child(overlay)
     return btn
