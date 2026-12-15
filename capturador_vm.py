@@ -391,6 +391,17 @@ def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
     return True, msg, cmd_str
 
 
+def vnc_host_port(uri: str) -> tuple[str, str]:
+    """Host y puerto de una URI vnc://. Ojo: virsh domdisplay usa el
+    número de pantalla (vnc://127.0.0.1:0), no el puerto: el puerto
+    real es 5900 + número de pantalla."""
+    host = uri.split("://", 1)[1].split("/")[0]
+    host, _, p = host.partition(":")
+    if p.isdigit() and int(p) < 100:  # es un número de pantalla
+        p = str(5900 + int(p))
+    return host or "127.0.0.1", p or "5900"
+
+
 def vm_switch_to_vnc(vm: str) -> tuple[bool, str]:
     """Reconfigura los gráficos de una VM de SPICE a VNC local
     (127.0.0.1, solo en local). Aplica en el siguiente arranque."""
@@ -698,9 +709,7 @@ class VMViewerWindow(Gtk.Window):
         return pf
 
     def _setup_gvnc(self) -> None:
-        host = self.uri.split("://", 1)[1].split("/")[0]
-        host, _, port = host.partition(":")
-        port = port or "5900"
+        host, port = vnc_host_port(self.uri)
         conn = GVnc.Connection()
         self.conn = conn
         self.gvnc_fb = None
@@ -737,6 +746,7 @@ class VMViewerWindow(Gtk.Window):
             conn.set_auth_type(1)
 
     def on_gvnc_initialized(self, *args) -> None:
+        self.gvnc_ready = True
         self.conn.set_pixel_format(self._make_pixel_format())
         self._alloc_fb(self.conn.get_width() or 640, self.conn.get_height() or 480)
         self.conn.framebuffer_update_request(
@@ -753,11 +763,16 @@ class VMViewerWindow(Gtk.Window):
             )
 
     def on_gvnc_resize(self, *args) -> None:
+        # Puede llegar durante el saludo inicial: redimensionar el
+        # framebuffer sí, pero pedir actualizaciones solo si ya está
+        # inicializada la conexión (antes sería una violación del
+        # protocolo y el servidor cortaría).
         self._alloc_fb(self.conn.get_width() or self.fb_w,
                        self.conn.get_height() or self.fb_h)
-        self.conn.framebuffer_update_request(
-            False, 0, 0, self.fb_w, self.fb_h
-        )
+        if getattr(self, "gvnc_ready", False):
+            self.conn.framebuffer_update_request(
+                False, 0, 0, self.fb_w, self.fb_h
+            )
 
     def on_gvnc_update(self, *args) -> None:
         self.dirty = True
@@ -767,6 +782,7 @@ class VMViewerWindow(Gtk.Window):
 
     def on_gvnc_error(self, _conn, *args) -> None:
         self.status.set_text("Error de conexión VNC.")
+        self.main_win.log_msg(f"⚠ [{self.vm}] VNC: {args}")
 
     def render_if_dirty(self) -> bool:
         """Pinta el framebuffer en la ventana como mucho 5 veces por segundo
@@ -1536,7 +1552,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         rec: dict = {"webm": path, "mode": mode, "fps": fps}
         if mode == "vnc":
             uri = vm_display_uri(vm) or ""
-            host = uri.split("://", 1)[1]
+            host, _port = vnc_host_port(uri)
             rec["proc"] = subprocess.Popen(
                 [
                     "ffmpeg", "-y",
