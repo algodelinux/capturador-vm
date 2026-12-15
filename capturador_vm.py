@@ -38,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -242,7 +243,11 @@ def record_assemble(rec: dict) -> tuple[bool, str]:
         "ffmpeg", "-y",
         "-framerate", str(rec["fps"]),
         "-i", frames,
-        "-c:v", "libvpx", "-b:v", "1M", "-pix_fmt", "yuv420p",
+        # CRF 10: calidad alta; cpu-used 5 + deadline realtime: codificar
+        # rápido para no tener la app mucho tiempo ocupada al parar
+        "-c:v", "libvpx", "-crf", "10", "-b:v", "2M",
+        "-deadline", "realtime", "-cpu-used", "5",
+        "-pix_fmt", "yuv420p",
         rec["webm"],
     ]
     code, out = run_cmd(cmd)
@@ -956,16 +961,17 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         self.refresh_states()
         return GLib.SOURCE_REMOVE
 
-    def _capture_frame(self, vm: str) -> bool:
-        """Un fotograma de la grabación en modo frames: se llama con la
-        frecuencia de fps mientras la grabación esté activa."""
-        rec = self.recordings.get(vm)
-        if not rec or rec["mode"] != "frames":
-            return GLib.SOURCE_REMOVE
-        rec["frames"] += 1
-        png = os.path.join(rec["dir"], f"frame-{rec['frames']:04d}.png")
-        run_cmd(["virsh", "screenshot", vm, png])
-        return GLib.SOURCE_CONTINUE
+    def _frame_loop(self, vm: str, rec: dict) -> None:
+        """Bucle de captura de fotogramas, en segundo plano para no
+        bloquear la interfaz: duerme 1/fps y captura con virsh screenshot."""
+        interval = 1.0 / max(1, rec["fps"])
+        n = 0
+        # Event.wait hace de "dormir despertando en el acto al parar"
+        while not rec["stop"].wait(interval):
+            n += 1
+            png = os.path.join(rec["dir"], f"frame-{n:04d}.png")
+            run_cmd(["virsh", "screenshot", vm, png])
+        rec["frames"] = n
 
     # ------------------------------------------------------------------
     def set_rec_indicator(self, vm: str, recording: bool) -> None:
@@ -1068,9 +1074,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 if mode == "frames":
                     rec["dir"] = tempfile.mkdtemp(prefix=f"grabacion-{vm}-")
                     rec["frames"] = 0
-                    rec["timer"] = GLib.timeout_add(
-                        max(1, int(1000 / fps)), self._capture_frame, vm
+                    rec["stop"] = threading.Event()
+                    rec["thread"] = threading.Thread(
+                        target=self._frame_loop, args=(vm, rec), daemon=True
                     )
+                    rec["thread"].start()
                 self.recordings[vm] = rec
                 self.set_rec_indicator(vm, True)
             elif action == "rec_stop":
@@ -1082,8 +1090,11 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                 elif rec["mode"] == "qmp":
                     ok, msg = record_stop(vm)
                 else:
-                    GLib.source_remove(rec["timer"])
-                    self.log_msg(f"— [{vm}] Montando el vídeo ({rec['frames']} fotogramas)…")
+                    rec["stop"].set()      # para el bucle de captura
+                    rec["thread"].join(timeout=10)
+                    self.log_msg(
+                        f"— [{vm}] Montando el vídeo ({rec['frames']} fotogramas)…"
+                    )
                     ok, msg = record_assemble(rec)
                 self.log_msg(("✔ " if ok else "✖ ") + msg)
             elif action == "preview":
