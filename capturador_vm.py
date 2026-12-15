@@ -94,6 +94,28 @@ def run_cmd(cmd: list[str]) -> tuple[int, str]:
         return 124, f"Tiempo de espera agotado: {' '.join(cmd)}"
 
 
+_virsh_prefix_cache: list[str] | None = None
+
+
+def virsh_prefix() -> list[str]:
+    """Prefijo de comando virsh con el URI de conexión adecuado.
+
+    Las máquinas se crean con qemu:///system (igual que virt-install), así
+    que la lista y las operaciones deben usar también qemu:///system;
+    si el usuario no tiene acceso a ese URI se usa el por defecto de virsh.
+    El resultado se cachea para no repetir la sonda en cada refresco.
+    """
+    global _virsh_prefix_cache
+    if _virsh_prefix_cache is None:
+        system = ["virsh", "--connect", "qemu:///system", "list", "--all", "--name"]
+        _virsh_prefix_cache = (
+            ["virsh", "--connect", "qemu:///system"]
+            if run_cmd(system)[0] == 0
+            else ["virsh"]
+        )
+    return _virsh_prefix_cache
+
+
 def list_vms() -> list[dict[str, object]]:
     """Devuelve la lista de VMs con nombre, estado y persistencia.
 
@@ -101,7 +123,7 @@ def list_vms() -> list[dict[str, object]]:
     está en ejecución: al apagarse desaparece de la configuración de
     libvirt. Un dominio persistente sigue definido aunque esté apagado.
     """
-    code, out = run_cmd(["virsh", "list", "--all", "--name"])
+    code, out = run_cmd([*virsh_prefix(), "list", "--all", "--name"])
     if code != 0:
         return []
     vms = []
@@ -109,9 +131,9 @@ def list_vms() -> list[dict[str, object]]:
         name = name.strip()
         if not name:
             continue
-        _c, state = run_cmd(["virsh", "domstate", name])
+        _c, state = run_cmd([*virsh_prefix(), "domstate", name])
         persistent = True
-        _c, info = run_cmd(["virsh", "dominfo", name])
+        _c, info = run_cmd([*virsh_prefix(), "dominfo", name])
         for line in info.splitlines():
             key, _, value = line.partition(":")
             if key.strip().lower() == "persistent":
@@ -153,7 +175,7 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     base = os.path.join(out_dir, f"captura-{vm}-{stamp}")
     ppm = base + ".ppm"
     png = base + ".png"
-    cmd = ["virsh", "qemu-monitor-command", vm, "--hmp", f"screendump {shlex.quote(ppm)}"]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--hmp", f"screendump {shlex.quote(ppm)}"]
     code, out = run_cmd(cmd)
     if code != 0:
         return False, f"[{vm}] Error en screendump: {out}", [shlex.join(cmd)]
@@ -172,7 +194,7 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
         f'"job-id": "{JOB_ID}", "format": "webm", '
         f'"filepath": "{webm}", "framerate": {fps}}}}}'
     )
-    cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--pretty", args]
     code, out = run_cmd(cmd)
     if code != 0 or '"error"' in out:
         return False, f"[{vm}] Error al iniciar grabación: {out}", ""
@@ -182,7 +204,7 @@ def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str]:
 def record_stop(vm: str) -> tuple[bool, str]:
     """Detiene la grabación activa de una VM."""
     args = f'{{"execute": "record-stop", "arguments": {{"job-id": "{JOB_ID}"}}}}'
-    cmd = ["virsh", "qemu-monitor-command", vm, "--pretty", args]
+    cmd = [*virsh_prefix(), "qemu-monitor-command", vm, "--pretty", args]
     code, out = run_cmd(cmd)
     if code != 0 or '"error"' in out:
         return False, f"[{vm}] Error al detener grabación: {out}"
@@ -191,7 +213,7 @@ def record_stop(vm: str) -> tuple[bool, str]:
 
 def vm_start(vm: str) -> tuple[bool, str, str]:
     """Arranca una VM apagada. Devuelve (ok, mensaje, comando)."""
-    cmd = ["virsh", "start", vm]
+    cmd = [*virsh_prefix(), "start", vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
@@ -202,7 +224,7 @@ def vm_start(vm: str) -> tuple[bool, str, str]:
 def vm_shutdown(vm: str, force: bool = False) -> tuple[bool, str, str]:
     """Apaga una VM de forma limpia (ACPI) o forzada. Devuelve (ok, mensaje, comando)."""
     accion = "destroy" if force else "shutdown"
-    cmd = ["virsh", accion, vm]
+    cmd = [*virsh_prefix(), accion, vm]
     code, out = run_cmd(cmd)
     cmd_str = shlex.join(cmd)
     if code != 0:
@@ -222,7 +244,7 @@ def vm_create(
     (el disco virtual sí se conserva).
     Devuelve (ok, mensaje, comando)."""
     # Validación previa: ¿existe ya una máquina con ese nombre?
-    code, _out = run_cmd(["virsh", "domid", name])
+    code, _out = run_cmd([*virsh_prefix(), "domid", name])
     if code == 0:
         return (
             False,
@@ -277,7 +299,7 @@ def vm_create(
 
 def vm_display_uri(vm: str) -> str | None:
     """URI de la pantalla de la VM (spice://... o vnc://...)."""
-    code, out = run_cmd(["virsh", "domdisplay", vm])
+    code, out = run_cmd([*virsh_prefix(), "domdisplay", vm])
     if code == 0 and out.strip():
         return out.strip().splitlines()[0]
     return None
@@ -808,7 +830,8 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
             if vm["name"] in selected:
                 self.tree.get_selection().select_iter(itr)
         if announce:
-            self.log_msg(f"Cargadas {len(vms)} máquinas.")
+            uri = " ".join(virsh_prefix()[1:]) or "(URI por defecto)"
+            self.log_msg(f"Cargadas {len(vms)} máquinas [{uri}].")
             if not qemu_supports_record():
                 ver = qemu_version() or "?"
                 self.log_msg(
