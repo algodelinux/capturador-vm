@@ -270,11 +270,16 @@ def vm_delete(vm: str, delete_disk: bool = False) -> tuple[bool, str, str]:
             run_cmd(["virsh", "destroy", vm])
         cmd_str += f"virsh shutdown {shlex.quote(vm)} ; "
 
-    # 2) undefine; una VM transitoria ya no existe al apagarse
+    # 2) undefine; una VM transitoria ya no existe al apagarse, y en ese
+    #    caso (o si desapareció antes) no hay nada que "undefine": no
+    #    es un error, la máquina ya está eliminada.
     code, out = run_cmd(["virsh", "undefine", vm])
     cmd_str += shlex.join(["virsh", "undefine", vm])
-    if "transient" in out:
-        msg = f"[{vm}] Máquina transitoria: se apagó y quedó eliminada."
+    if "transient" in out or "failed to get domain" in out:
+        msg = (
+            f"[{vm}] La máquina ya no estaba definida en libvirt "
+            "(transitoria apagada o eliminada antes)."
+        )
     elif code != 0:
         return False, f"[{vm}] Error al eliminar: {out}", cmd_str
     else:
