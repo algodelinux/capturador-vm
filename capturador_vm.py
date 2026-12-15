@@ -897,10 +897,13 @@ class VMViewerWindow(Gtk.Window):
         stride = self.fb_w * 4
         try:
             buf = bytearray(data)
-            # BGRX (little-endian) -> RGB del Pixbuf
-            buf[0::4] = data[2::4]
+            # QEMU entrega los píxeles como RGBX (byte 0 = rojo): se
+            # verifica empíricamente; con otro servidor habría que
+            # invertir estas dos líneas (R y B) si los colores salieran
+            # intercambiados.
+            buf[0::4] = data[0::4]
             buf[1::4] = data[1::4]
-            buf[2::4] = data[0::4]
+            buf[2::4] = data[2::4]
             pixbuf = GdkPixbuf.Pixbuf.new_from_data(
                 bytes(buf[: 3 * w * h]),
                 GdkPixbuf.Colorspace.RGB,
