@@ -724,10 +724,35 @@ class VMViewerWindow(Gtk.Window):
         for sig in ("vnc-error", "vnc-auth-unsupported", "vnc-auth-failure"):
             conn.connect(sig, self.on_gvnc_error)
         conn.connect("vnc-auth-choose-type", self.on_gvnc_auth)
+        # Diagnóstico del saludo VNC: cada etapa queda en el registro
+        conn.connect("vnc-connected", lambda *a: (
+            self.status.set_text("Conectado; negociando el protocolo…"),
+            self.main_win.log_msg(f"— [{self.vm}] VNC: TCP conectado")))
+        conn.connect("vnc-desktop-rename", lambda *a: (
+            self.main_win.log_msg(f"— [{self.vm}] VNC: escritorio identificado")))
+        conn.connect("vnc-pixel-format-changed", lambda *a: (
+            self.main_win.log_msg(f"— [{self.vm}] VNC: formato de píxel negociado")))
+        conn.connect("vnc-auth-credential", lambda *a: (
+            self.main_win.log_msg(f"⚠ [{self.vm}] VNC: pide credenciales: {a}")))
         conn.set_shared(True)
         self._alloc_fb(640, 480)  # provisional hasta vnc-desktop-resize
         conn.open_host(host, port)
         self.render_timer = GLib.timeout_add(200, self.render_if_dirty)
+        # Aviso si el saludo no completa en 10 s
+        self._init_watchdog = GLib.timeout_add_seconds(10, self.on_gvnc_stalled)
+
+    def on_gvnc_stalled(self) -> bool:
+        if not getattr(self, "gvnc_ready", False):
+            self.status.set_text(
+                "La conexión no completa el saludo. Mira el registro de "
+                "operaciones y el terminal para el diagnóstico."
+            )
+            self.main_win.log_msg(
+                f"⚠ [{self.vm}] VNC: el saludo no completa en 10 s. "
+                "Conecta a mano para comparar: "
+                f"vncviewer {vnc_host_port(self.uri)[0]}:{vnc_host_port(self.uri)[1]}"
+            )
+        return GLib.SOURCE_REMOVE
 
     def _alloc_fb(self, w: int, h: int) -> None:
         pf = self._make_pixel_format()
@@ -747,6 +772,8 @@ class VMViewerWindow(Gtk.Window):
 
     def on_gvnc_initialized(self, *args) -> None:
         self.gvnc_ready = True
+        if hasattr(self, "_init_watchdog"):
+            GLib.source_remove(self._init_watchdog)
         self.conn.set_pixel_format(self._make_pixel_format())
         self._alloc_fb(self.conn.get_width() or 640, self.conn.get_height() or 480)
         self.conn.framebuffer_update_request(
