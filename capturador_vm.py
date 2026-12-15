@@ -139,8 +139,9 @@ def qemu_supports_record() -> bool:
 # ----------------------------------------------------------------------------
 # Operaciones sobre las VMs
 # ----------------------------------------------------------------------------
-def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
-    """Captura la pantalla de una VM. Devuelve (ok, mensaje, comandos)."""
+def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str], str]:
+    """Captura la pantalla de una VM.
+    Devuelve (ok, mensaje, comandos, ruta del archivo generado)."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     png = os.path.join(out_dir, f"captura-{vm}-{stamp}.png")
 
@@ -150,7 +151,7 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     cmd = ["virsh", "screenshot", vm, png]
     code, out = run_cmd(cmd)
     if code == 0 and os.path.exists(png):
-        return True, f"[{vm}] Captura guardada: {png}", [shlex.join(cmd)]
+        return True, f"[{vm}] Captura guardada: {png}", [shlex.join(cmd)], png
     cmds = [shlex.join(cmd)]
 
     # 2) Alternativa: screendump del monitor de QEMU. El volcado se
@@ -164,7 +165,7 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
     if not os.path.exists(ppm):
         return False, (
             f"[{vm}] La captura no se generó (¿está la máquina en marcha?): {out}"
-        ), cmds
+        ), cmds, ""
 
     # 3) Convertir PPM a PNG (ImageMagick v7 'magick' o v6 'convert')
     for tool in ("magick", "convert"):
@@ -172,7 +173,7 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
             run_cmd(["rm", "-f", ppm])
             return True, f"[{vm}] Captura guardada: {png}", cmds + [
                 f"{tool} {shlex.quote(ppm)} {shlex.quote(png)}"
-            ]
+            ], png
 
     # 4) Sin ImageMagick: dejar el PPM en el directorio de destino
     dst = png[:-4] + ".ppm"
@@ -181,8 +182,8 @@ def screenshot(vm: str, out_dir: str) -> tuple[bool, str, list[str]]:
         return True, (
             f"[{vm}] Captura guardada en PPM (instala imagemagick para "
             f"obtener PNG): {dst}"
-        ), cmds + [f"cp {shlex.quote(ppm)} {shlex.quote(dst)}"]
-    return True, f"[{vm}] Captura guardada (PPM): {ppm}", cmds
+        ), cmds + [f"cp {shlex.quote(ppm)} {shlex.quote(dst)}"], dst
+    return True, f"[{vm}] Captura guardada (PPM): {ppm}", cmds, ppm
 
 
 def record_start(vm: str, out_dir: str, fps: int) -> tuple[bool, str, str, str]:
@@ -1078,7 +1079,7 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         for vm in vms:
             if action == "shot":
-                ok, msg, cmds = screenshot(vm, self.out_dir)
+                ok, msg, cmds, _path = screenshot(vm, self.out_dir)
                 self.log_msg(("✔ " if ok else "✖ ") + msg)
                 for c in cmds:
                     self.log_msg("    $ " + c)
@@ -1247,17 +1248,23 @@ def cli_capture(args: list[str]) -> int:
     out_dir = os.path.expanduser(args[2] if len(args) > 2 else "~/Vídeos")
     if not os.path.isdir(out_dir):
         out_dir = os.path.expanduser("~")
-    ok, msg, cmds = screenshot(vm, out_dir)
+    ok, msg, cmds, path = screenshot(vm, out_dir)
     print(("✔ " if ok else "✖ ") + msg)
     for c in cmds:
         print("    $ " + c)
-    # Notificación visual del escritorio, si está disponible
+    # Notificación visual del escritorio: con la miniatura de la captura
+    # como icono se ve al vuelo qué se ha capturado, sin abrir nada.
     if shutil.which("notify-send"):
-        subprocess.run(
-            ["notify-send", "-a", "Capturador VM",
-             "Captura guardada ✔" if ok else "Error en la captura ✖", msg],
-            check=False,
-        )
+        notif = ["notify-send", "-a", "Capturador VM",
+                 "Captura guardada ✔" if ok else "Error en la captura ✖",
+                 msg]
+        if ok and path:
+            notif += ["-i", path]  # miniatura en la burbuja
+        if ok and path:
+            notif += ["-A", "Ver=ver"]  # botón "Ver" (abre la imagen)
+        res = subprocess.run(notif, check=False, capture_output=True, text=True)
+        if ok and path and res.stdout.strip() == "ver":
+            subprocess.run(["xdg-open", path], check=False)
     return 0 if ok else 1
 
 
