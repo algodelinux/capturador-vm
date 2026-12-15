@@ -646,13 +646,10 @@ class VMViewerWindow(Gtk.Window):
         stride = w * 4
         self.gvnc_buf = ctypes.create_string_buffer(stride * h)
         pf = self._make_pixel_format()
+        # Argumentos posicionales: new(buffer, width, height, rowstride,
+        # localFormat, remoteFormat)
         self.gvnc_fb = GVnc.BaseFramebuffer.new(
-            buffer=ctypes.addressof(self.gvnc_buf),
-            width=w,
-            height=h,
-            rowstride=stride,
-            local_format=pf,
-            remote_format=pf,
+            ctypes.addressof(self.gvnc_buf), w, h, stride, pf, pf
         )
         self.conn.set_framebuffer(self.gvnc_fb)
         self.fb_w, self.fb_h = w, h
