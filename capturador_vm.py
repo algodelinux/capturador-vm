@@ -24,8 +24,7 @@ Características:
 
 Requisitos (Debian/Ubuntu):
     sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-libadwaita-1 \
-                     libvirt-clients virtinst imagemagick \
-                     gir1.2-spiceclientgtk-3.0 gir1.2-gtk-vnc-2.0
+                     libvirt-clients virtinst imagemagick virt-viewer
 
 Uso:
     python3 capturador_vm.py
@@ -35,6 +34,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -58,24 +58,11 @@ try:
 except (ValueError, ImportError):  # pragma: no cover
     Graphene = None
 
-try:
-    gi.require_version("SpiceClientGtk", "3.0")
-    gi.require_version("SpiceClientGLib", "2.0")
-    from gi.repository import SpiceClientGLib, SpiceClientGtk  # type: ignore
-
-    HAVE_SPICE = True
-except Exception as _spice_err:  # noqa: BLE001
-    HAVE_SPICE = False
-    # Que el motivo exacto no se pierda: se ve en la terminal al arrancar
-    print(f"Aviso: visor SPICE no disponible ({_spice_err})", file=sys.stderr)
-
-try:
-    gi.require_version("GtkVnc", "2.0")
-    from gi.repository import GtkVnc  # type: ignore
-
-    HAVE_VNC = True
-except (ValueError, ImportError):
-    HAVE_VNC = False
+# Nota: el visor de pantallas se abre con remote-viewer (paquete
+# virt-viewer) como proceso externo. Los widgets SPICE/VNC de GTK
+# (SpiceClientGtk, GtkVnc) son para GTK 3 y no pueden cargarse en un
+# proceso GTK 4: "Requiring namespace 'Gtk' version '3.0', but '4.0'
+# is already loaded".
 
 JOB_ID = "capturador-vm"
 
@@ -275,156 +262,6 @@ def vm_display_uri(vm: str) -> str | None:
     if code == 0 and out.strip():
         return out.strip().splitlines()[0]
     return None
-
-
-# ----------------------------------------------------------------------------
-# Ventana de vista previa de la pantalla de una VM
-# ----------------------------------------------------------------------------
-class VMPreviewWindow(Gtk.Window):
-    """Muestra en directo la pantalla de una VM (SPICE o VNC) y permite
-    capturar el fotograma actual con un solo clic (o Ctrl+S)."""
-
-    def __init__(self, app: Gtk.Application, vm: str, uri: str, main_win) -> None:
-        super().__init__(application=app)
-        self.set_title(f"Pantalla de {vm}")
-        self.set_default_size(900, 650)
-        self.vm = vm
-        self.uri = uri
-        self.main_win = main_win
-
-        header = Gtk.HeaderBar()
-        btn_shot = Gtk.Button(label="📸 Capturar ahora")
-        btn_shot.set_tooltip_text("Capturar el fotograma actual (Ctrl+S)")
-        btn_shot.connect("clicked", self.on_capture)
-        header.pack_end(btn_shot)
-        self.set_titlebar(header)
-
-        # Atajo de teclado: Ctrl+S para capturar el fotograma actual
-        shortcut = Gtk.Shortcut(
-            trigger=Gtk.KeyvalTrigger(
-                keyval=Gdk.KEY_s,
-                modifiers=Gdk.ModifierType.CONTROL_MASK,
-            ),
-            action=Gtk.CallbackAction.new(self.on_shortcut_capture),
-        )
-        ctrl = Gtk.ShortcutController()
-        ctrl.add_shortcut(shortcut)
-        self.add_controller(ctrl)
-
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_margin_top(6)
-        box.set_margin_bottom(6)
-        box.set_margin_start(6)
-        box.set_margin_end(6)
-        self.set_child(box)
-
-        scheme = uri.split("://")[0].lower()
-        viewer = None
-        if scheme == "spice" and HAVE_SPICE:
-            try:
-                session = SpiceClientGLib.Session()
-                session.set_property("uri", uri)
-                self.session = session
-                viewer = SpiceClientGtk.Display.new(session, 0)
-                session.connect("channel-new", self.on_channel_new)
-                session.connect()
-                self.main_win.log_msg(f"— [{vm}] Conectando a {uri}…")
-            except Exception as exc:  # noqa: BLE001
-                viewer = None
-                self.main_win.log_msg(f"⚠ [{vm}] Error SPICE: {exc}")
-        elif scheme == "vnc" and HAVE_VNC:
-            try:
-                host, port = self.parse_host_port(uri, 5900)
-                viewer = GtkVnc.Display()
-                viewer.set_scaling(True)
-                viewer.open_host(host, str(port))
-                self.main_win.log_msg(f"— [{vm}] Conectando a {uri}…")
-            except Exception as exc:  # noqa: BLE001
-                viewer = None
-                self.main_win.log_msg(f"⚠ [{vm}] Error VNC: {exc}")
-
-        if viewer is None:
-            if scheme == "spice" and not HAVE_SPICE:
-                msg = "Falta el visor SPICE. Instala: gir1.2-spiceclientgtk-3.0"
-            elif scheme == "vnc" and not HAVE_VNC:
-                msg = "Falta el visor VNC. Instala: gir1.2-gtk-vnc-2.0"
-            else:
-                msg = f"No se pudo abrir el visor para: {uri}"
-            viewer = Gtk.Label(label=msg)
-        else:
-            viewer.set_vexpand(True)
-            viewer.set_hexpand(True)
-            try:
-                viewer.set_scaling(True)  # SPICE: ajustar al tamaño de ventana
-            except AttributeError:
-                pass
-
-        # Estado de la conexión: se ve mientras se conecta y desaparece
-        # unos segundos después de abrirse la sesión.
-        self.status = Gtk.Label(label=f"Conectando a {uri}…")
-        self.status.set_margin_top(6)
-        box.append(self.status)
-        box.append(viewer)
-
-    def on_channel_new(self, _session, channel) -> None:
-        """Escucha el canal principal de SPICE para saber si la conexión
-        se abre o falla, y lo anota en el registro de operaciones."""
-        if isinstance(channel, SpiceClientGLib.MainChannel):
-            channel.connect_after("event", self.on_channel_event)
-
-    def on_channel_event(self, _channel, event) -> None:
-        ev = SpiceClientGLib.ChannelEvent
-        if event == ev.SPICE_CHANNEL_OPENED:
-            self.main_win.log_msg(f"✔ [{self.vm}] Visor conectado.")
-            self.status.set_text("Conectado ✔")
-
-            def hide_status() -> bool:
-                self.status.set_visible(False)
-                return GLib.SOURCE_REMOVE
-
-            GLib.timeout_add_seconds(2, hide_status)
-            return
-        causas = {
-            ev.SPICE_CHANNEL_ERROR_CONNECT: (
-                "no se pudo conectar. ¿Está la máquina en marcha y el "
-                "puerto SPICE accesible desde esta sesión?"
-            ),
-            ev.SPICE_CHANNEL_ERROR_AUTH: "error de autenticación",
-            ev.SPICE_CHANNEL_ERROR_TLS: "error de TLS",
-            ev.SPICE_CHANNEL_ERROR_LINK: "error de enlace con el servidor",
-        }
-        if event in causas:
-            msg = f"✖ [{self.vm}] SPICE: {causas[event]}"
-            self.main_win.log_msg(msg)
-            self.status.set_text(causas[event])
-
-    @staticmethod
-    def parse_host_port(uri: str, default_port: int) -> tuple[str, int]:
-        """Extrae host y puerto de una URI vnc://host:puerto."""
-        rest = uri.split("://", 1)[1]
-        host, _, port = rest.partition(":")
-        return host or "127.0.0.1", int(port) if port else default_port
-
-    def on_shortcut_capture(self, *_args) -> bool:
-        """Manejador del atajo Ctrl+S: captura e indica que está gestionado."""
-        self.on_capture(None)
-        return True  # consume la tecla, evita que llegue a la VM
-
-    def on_capture(self, _btn: Gtk.Button) -> None:
-        out_dir = self.main_win.out_dir
-        ok, msg, cmds = screenshot(self.vm, out_dir)
-        self.main_win.log_msg(("✔ " if ok else "✖ ") + msg)
-        for c in cmds:
-            self.main_win.log_msg("    $ " + c)
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            modal=True,
-            message_type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text=msg,
-        )
-        dialog.connect("response", lambda d, *_: d.destroy())
-        dialog.present()
 
 
 # ----------------------------------------------------------------------------
@@ -634,7 +471,6 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
 
         self.recordings: dict[str, str] = {}  # vm -> archivo webm activo
         self.all_vms: list[dict[str, str]] = []  # caché de la última carga
-        self.previews: list[Gtk.Window] = []  # ventanas de vista previa abiertas
         self.out_dir = os.path.expanduser("~/Vídeos")
         if not os.path.isdir(self.out_dir):
             self.out_dir = os.path.expanduser("~")
@@ -992,13 +828,6 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
         NewVMDialog(self, on_created).present()
 
     # ------------------------------------------------------------------
-    def close_preview(self, win: Gtk.Window) -> bool:
-        """Limpia la referencia de una ventana de vista previa al cerrarla."""
-        if win in self.previews:
-            self.previews.remove(win)
-        return False  # permite el cierre normal
-
-    # ------------------------------------------------------------------
     def on_action(self, action: str) -> None:
         vms = self.selected_vms()
         if not vms:
@@ -1031,11 +860,18 @@ class CapturadorVMWindow(Gtk.ApplicationWindow):
                         "gráficos SPICE/VNC?"
                     )
                     continue
-                self.log_msg(f"✔ [{vm}] Abriendo visor: {uri}")
-                win = VMPreviewWindow(self.get_application(), vm, uri, self)
-                win.connect("close-request", lambda w: self.close_preview(w))
-                self.previews.append(win)
-                win.present()
+                if shutil.which("remote-viewer") is None:
+                    self.log_msg(
+                        f"⚠ [{vm}] Falta el visor. Instálalo con: "
+                        "sudo apt install virt-viewer"
+                    )
+                    continue
+                cmd = ["remote-viewer", uri]
+                try:
+                    subprocess.Popen(cmd, start_new_session=True)
+                    self.log_msg(f"✔ [{vm}] Visor abierto: {shlex.join(cmd)}")
+                except OSError as exc:  # noqa: BLE001
+                    self.log_msg(f"✖ [{vm}] No se pudo abrir el visor: {exc}")
             elif action == "vm_start":
                 ok, msg, cmd = vm_start(vm)
                 self.log_msg(("✔ " if ok else "✖ ") + msg + "    $ " + cmd)
